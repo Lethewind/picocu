@@ -1,0 +1,573 @@
+{
+  "schema_version": 1,
+  "policy": "Exact per-rule, per-file, per-match allowlist only. Directory-wide allowlisting is strictly forbidden.",
+  "entries": [
+    {
+      "rule": "PII-05",
+      "path": "app/src/main/java/dev/lethewind/picocu/ui/ConsoleView.kt",
+      "match": "ConsoleSection.LAN",
+      "reason": "Kotlin enum constant ConsoleSection.LAN (not a domain name)",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-05",
+      "path": "gradle/wrapper/gradle-wrapper.properties",
+      "match": "21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607",
+      "reason": "Official Gradle 9.4.1-bin.zip distribution SHA-256 verification checksum",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt",
+      "match": "192.168.50.22",
+      "reason": "RFC 1918 synthetic test vector verifying private IP redaction in DiagnosticsRedactor",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt",
+      "match": "192.168.1.88",
+      "reason": "RFC 1918 synthetic test vector verifying private IP redaction in DiagnosticsRedactor",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt",
+      "match": "10.0.12.34",
+      "reason": "RFC 1918 synthetic test vector verifying private IP redaction in DiagnosticsRedactor",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt",
+      "match": "172.20.5.6",
+      "reason": "RFC 1918 synthetic test vector verifying private IP redaction in DiagnosticsRedactor",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt",
+      "match": "192.168.1.10",
+      "reason": "RFC 1918 synthetic test vector verifying private IP redaction in error strings",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "127.10.20.30",
+      "reason": "Loopback 127.0.0.0/8 CIDR boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "10.0.0.1",
+      "reason": "RFC 1918 10.0.0.0/8 lower boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "10.255.255.254",
+      "reason": "RFC 1918 10.0.0.0/8 upper boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "172.16.0.1",
+      "reason": "RFC 1918 172.16.0.0/12 lower boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "172.24.10.5",
+      "reason": "RFC 1918 172.16.0.0/12 interior boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "172.31.255.254",
+      "reason": "RFC 1918 172.16.0.0/12 upper boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "192.168.0.1",
+      "reason": "RFC 1918 192.168.0.0/16 lower boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "192.168.100.200",
+      "reason": "RFC 1918 192.168.0.0/16 interior boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "192.168.1.42",
+      "reason": "IPv4-mapped IPv6 RFC 1918 boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "8.8.8.8",
+      "reason": "Non-RFC1918 public IP negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "1.1.1.1",
+      "reason": "Non-RFC1918 public IP negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "9.255.255.255",
+      "reason": "Just-below 10.0.0.0/8 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "11.0.0.1",
+      "reason": "Just-above 10.0.0.0/8 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "100.64.0.1",
+      "reason": "CGNAT 100.64.0.0/10 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "169.254.1.1",
+      "reason": "Link-local 169.254.0.0/16 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "172.15.255.255",
+      "reason": "Just-below 172.16.0.0/12 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "172.32.0.1",
+      "reason": "Just-above 172.16.0.0/12 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "192.167.1.1",
+      "reason": "Just-below 192.168.0.0/16 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt",
+      "match": "192.169.1.1",
+      "reason": "Just-above 192.168.0.0/16 negative boundary unit test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt",
+      "match": "192.168.1.50",
+      "reason": "RFC 1918 synthetic Host/remoteAddress boundary test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt",
+      "match": "192.168.1.20",
+      "reason": "RFC 1918 synthetic Host header LAN validation test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt",
+      "match": "8.8.8.8",
+      "reason": "Public IP negative Host header validation test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-02",
+      "path": "app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt",
+      "match": "Bearer 0000000000000000000000000000000000000000000000000000000000000000",
+      "reason": "All-zero synthetic wrong Bearer token test vector for auth rate limiter",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-05",
+      "path": "app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt",
+      "match": "0000000000000000000000000000000000000000000000000000000000000000",
+      "reason": "All-zero 64-hex synthetic test vector for auth rate limiter",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "192.168.1.5",
+      "reason": "RFC 1918 synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "10.0.0.8",
+      "reason": "RFC 1918 synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "172.16.3.4",
+      "reason": "RFC 1918 synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "172.31.255.1",
+      "reason": "RFC 1918 upper-range synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "169.254.10.2",
+      "reason": "Link-local synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "8.8.8.8",
+      "reason": "Non-private IP negative test vector for redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "172.32.0.1",
+      "reason": "Non-RFC1918 upper boundary negative test vector for redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "110.10.10.10",
+      "reason": "Non-RFC1918 10.x prefix-collision negative test vector for redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "192.168.0.1",
+      "reason": "RFC 1918 lower boundary test vector verifying window title redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt",
+      "match": "10.1.2.3",
+      "reason": "RFC 1918 synthetic test vector verifying companion linkLabel redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-05",
+      "path": "app/src/test/java/dev/lethewind/picocu/SpatialUiTest.kt",
+      "match": "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccdd9f0e",
+      "reason": "Deterministic synthetic 64-hex test vector for token preview masking",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/V04HardeningTest.kt",
+      "match": "token = \"abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\"",
+      "reason": "Deterministic synthetic 64-hex test token in V04HardeningTest",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-05",
+      "path": "app/src/test/java/dev/lethewind/picocu/V04HardeningTest.kt",
+      "match": "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789",
+      "reason": "Deterministic synthetic 64-hex test token in V04HardeningTest",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/V04IntegrationContractTest.kt",
+      "match": "token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"",
+      "reason": "Deterministic synthetic 64-hex test token in V04IntegrationContractTest",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-05",
+      "path": "app/src/test/java/dev/lethewind/picocu/V04IntegrationContractTest.kt",
+      "match": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+      "reason": "Deterministic synthetic 64-hex test token in V04IntegrationContractTest",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-02",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05FeaturesTest.kt",
+      "match": "Bearer secretToken987654321",
+      "reason": "Synthetic test vector verifying Bearer redaction in Copilot memory",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05FeaturesTest.kt",
+      "match": "sk-secret1234567890abcdef",
+      "reason": "Synthetic sk-* pattern test vector verifying API key redaction in Copilot memory",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-02",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05FeaturesTest.kt",
+      "match": "Bearer superSecretToken123456",
+      "reason": "Synthetic Bearer test vector verifying clipboard redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05HardeningTest.kt",
+      "match": "password=\"DoubleSecret1\"",
+      "reason": "Synthetic quoted password test vector verifying clipboard redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-02",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05HardeningTest.kt",
+      "match": "Bearer LabelBearerToken98765",
+      "reason": "Synthetic Bearer test vector verifying clipboard label redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05HardeningTest.kt",
+      "match": "password=\"LabelSecret5\"",
+      "reason": "Synthetic password test vector verifying clipboard label redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05HardeningTest.kt",
+      "match": "password='HttpLabelSecret88'",
+      "reason": "Synthetic single-quoted password test vector verifying HTTP clipboard label redaction",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/V05IntegrationTest.kt",
+      "match": "192.168.10.22",
+      "reason": "RFC 1918 synthetic test vector verifying SpatialUiLogic.redactPrivateHosts",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-02",
+      "path": "app/src/test/java/dev/lethewind/picocu/copilot/CopilotEngineTest.kt",
+      "match": "Bearer test-openai-secret-123",
+      "reason": "Synthetic Bearer auth assertion against local mock HTTP server",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-03",
+      "path": "app/src/test/java/dev/lethewind/picocu/copilot/CopilotEngineTest.kt",
+      "match": "sk-live-secret-should-never-appear-in-export",
+      "reason": "Synthetic sk-* test vector verifying secret never appears in config export",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "app/src/test/java/dev/lethewind/picocu/copilot/CopilotEngineTest.kt",
+      "match": "secret = \"sk-live-secret-should-never-appear-in-export\"",
+      "reason": "Synthetic secret test vector verifying secret never appears in config export",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_cli.py",
+      "match": "token = \"0123456789abcdef\"",
+      "reason": "Synthetic hex test token prefix for HMAC discovery verification test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "10.0.0.5",
+      "reason": "RFC 1918 10.0.0.0/8 bind-address policy boundary test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "172.16.1.2",
+      "reason": "RFC 1918 172.16.0.0/12 bind-address policy boundary test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "192.168.1.50",
+      "reason": "RFC 1918 192.168.0.0/16 bind-address policy boundary test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "169.254.169.254",
+      "reason": "Cloud metadata / link-local SSRF negative policy test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "PII-03",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "192.168.1.20",
+      "reason": "RFC 1918 upstream URL policy / DNS rebinding test vector",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "secret = \"test-shared-hmac-secret-999\"",
+      "reason": "Synthetic HMAC test secret for local mock bridge test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "api_key=\"test-openai-key\"",
+      "reason": "Synthetic OpenAI test key for local mock bridge test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "api_key=\"secret-should-not-follow\"",
+      "reason": "Synthetic API key test vector verifying 3xx redirect blocking",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "secret = \"hardening-bridge-secret-xyz\"",
+      "reason": "Synthetic HMAC test secret for hardening unit test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "api_key=\"sk-ant-secret\"",
+      "reason": "Synthetic Anthropic test key for local mock bridge test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "secret = \"v05-session-test-secret\"",
+      "reason": "Synthetic HMAC test secret for session memory unit test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "password=\"DoubleQuoteSecret1\"",
+      "reason": "Synthetic quoted password test vector verifying sanitize_text_for_memory",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "password='SingleQuoteSecret2'",
+      "reason": "Synthetic single-quoted password test vector verifying sanitize_text_for_memory",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "secret = \"v05-hardening-secret\"",
+      "reason": "Synthetic HMAC test secret for v0.5 hardening unit test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_copilot_bridge.py",
+      "match": "api_key=\"sk-upstream-invalid\"",
+      "reason": "Synthetic API key test vector verifying upstream 401 -> 502 mapping",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_mcp.py",
+      "match": "TOKEN = \"super-secret-picocu-token-987654\"",
+      "reason": "Synthetic Bearer test token for local mock MCP server test",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_mcp.py",
+      "match": "token=\"explicit-333\"",
+      "reason": "Synthetic test token verifying token resolution precedence",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_mcp.py",
+      "match": "token=\"valid-secret-token\"",
+      "reason": "Synthetic test token verifying plaintext public HTTP rejection",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_qa.py",
+      "match": "token=\"valid-secret-token\"",
+      "reason": "Synthetic test token verifying plaintext public HTTP rejection in PicoClient",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_qa.py",
+      "match": "token = \"PROXY_REDIRECT_GUARD_TOKEN_777\"",
+      "reason": "Synthetic test token verifying proxy bypass and 3xx redirect blocking",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_qa.py",
+      "match": "secret = \"TOKEN_MOCK_E2E_XYZ_42\"",
+      "reason": "Synthetic test token for mock E2E QA replay server",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_v04_contract.py",
+      "match": "token=\"contract-token-1234567890\"",
+      "reason": "Synthetic test token for v0.4 contract tests",
+      "reviewer": "Lethewind"
+    },
+    {
+      "rule": "SEC-04",
+      "path": "tests/test_v05_features.py",
+      "match": "token = \"v05-test-bearer-token\"",
+      "reason": "Synthetic test token for v0.5 feature tests",
+      "reviewer": "Lethewind"
+    }
+  ]
+}

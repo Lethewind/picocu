@@ -1,0 +1,56 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.plugin.serialization'
+
+android {
+    namespace 'dev.lethewind.picocu'
+    compileSdk 37
+    buildToolsVersion "37.0.0"
+
+    defaultConfig {
+        applicationId 'dev.lethewind.picocu'
+        minSdk 32
+        targetSdk 35
+        versionCode 8
+        versionName "0.5.0"
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            maxHeapSize = "2g"
+            systemProperty "sun.net.http.allowRestrictedHeaders", "true"
+            if (gradle.startParameter.offline) {
+                def sdk = "org/robolectric/android-all-instrumented/15-robolectric-13954326-i7"
+                systemProperty "robolectric.dependency.dir", "${System.getProperty('user.home')}/.m2/repository/${sdk}"
+            }
+        }
+    }
+
+    packaging {
+        resources {
+            excludes += [
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*',
+                'META-INF/AL2.0',
+                'META-INF/LGPL2.1'
+            ]
+        }
+    }
+}
+
+dependencies {
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0'
+}

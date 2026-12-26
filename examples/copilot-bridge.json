@@ -1,0 +1,10 @@
+{
+  "bind": "127.0.0.1",
+  "port": 18780,
+  "secretFile": "~/.config/picocu/copilot-webhook.secret",
+  "upstreamOpenAiUrl": "https://api.example.com/v1",
+  "upstreamModel": "gpt-4o-mini",
+  "attachImage": true,
+  "maxHistoryTurns": 6,
+  "allowPlaintextLan": false
+}

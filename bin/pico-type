@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""pico-type: Push text, long URLs, or clipboard content from host into a PICO / Android XR headset.
+
+Zero third-party dependencies (pure Python standard library). Supports:
+  - Positional text:   pico-type "https://example.com/auth?code=123"
+  - Stdin pipe:        echo "hello world" | pico-type --submit
+  - Clipboard read:    pico-type --clipboard --clear --submit
+  - LAN HTTP + Token:  --url http://<headset-ip>:18768 --token-file /path/to/token
+  - Pluggable bridge:  PICOCU_BRIDGE_CMD / --bridge-cmd
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable, List, Optional, Sequence, Tuple
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+_MCP_DIR = _REPO_ROOT / "mcp"
+if str(_MCP_DIR) not in sys.path:
+    sys.path.insert(0, str(_MCP_DIR))
+
+from client import (  # noqa: E402
+    DEFAULT_PICOCU_URL,
+    PicoCuClient,
+    PicoCuError,
+    PicoCuValidationError,
+)
+
+
+def _clipboard_candidates(system_name: Optional[str] = None) -> List[List[str]]:
+    """Return ordered cross-platform clipboard read commands."""
+    env_override = os.environ.get("PICOCU_CLIPBOARD_CMD")
+    if env_override and env_override.strip():
+        try:
+            parsed = shlex.split(env_override.strip())
+        except ValueError as exc:
+            raise PicoCuValidationError(
+                f"Invalid PICOCU_CLIPBOARD_CMD syntax: {exc}",
+                code="INVALID_CONFIG",
+            ) from None
+        return [parsed] if parsed else []
+
+    sys_name = (system_name or platform.system()).lower()
+    candidates: List[List[str]] = []
+
+    if sys_name == "darwin":
+        candidates.append(["pbpaste"])
+    elif sys_name == "windows":
+        candidates.extend(
+            [
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"],
+                ["pwsh", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"],
+            ]
+        )
+    else:
+        if os.environ.get("WAYLAND_DISPLAY"):
+            candidates.append(["wl-paste", "--no-newline"])
+            candidates.append(["wl-paste"])
+        candidates.extend(
+            [
+                ["xclip", "-o", "-selection", "clipboard"],
+                ["xsel", "--clipboard", "--output"],
+                ["wl-paste", "--no-newline"],
+                ["wl-paste"],
+                ["pbpaste"],
+                ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"],
+                ["powershell", "-NoProfile", "-NonInteractive", "-Command", "Get-Clipboard"],
+            ]
+        )
+
+    deduped: List[List[str]] = []
+    seen = set()
+    for cmd in candidates:
+        key = tuple(cmd)
+        if key not in seen:
+            seen.add(key)
+            deduped.append(cmd)
+    return deduped
+
+
+def read_clipboard(
+    *,
+    system_name: Optional[str] = None,
+    runner: Optional[Callable[..., subprocess.CompletedProcess]] = None,
+    which_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> str:
+    """Read UTF-8 text from the host system clipboard across macOS/Linux/Windows."""
+    exec_run = runner or subprocess.run
+    find_bin = which_fn or shutil.which
+    tried: List[str] = []
+    errors: List[str] = []
+
+    for cmd in _clipboard_candidates(system_name=system_name):
+        exe = cmd[0]
+        if not find_bin(exe):
+            continue
+        tried.append(exe)
+        try:
+            proc = exec_run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                raw = proc.stdout if isinstance(proc.stdout, bytes) else str(proc.stdout or "").encode("utf-8")
+                return raw.decode("utf-8", errors="replace")
+            err = proc.stderr
+            if isinstance(err, bytes):
+                err = err.decode("utf-8", errors="replace")
+            errors.append(f"{Path(exe).name} (rc={proc.returncode}): {(err or '').strip()}")
+        except Exception as exc:
+            errors.append(f"{Path(exe).name}: {type(exc).__name__}")
+
+    if not tried:
+        raise PicoCuValidationError(
+            "No supported clipboard utility found (tried pbpaste, wl-paste, xclip, xsel, powershell). "
+            "Install one or pipe text via stdin instead.",
+            code="CLIPBOARD_UNAVAILABLE",
+        )
+    raise PicoCuValidationError(
+        f"Failed to read clipboard ({'; '.join(errors)})",
+        code="CLIPBOARD_READ_FAILED",
+    )
+
+
+def _strip_single_trailing_newline(text: str) -> str:
+    if text.endswith("\r\n"):
+        return text[:-2]
+    if text.endswith("\n"):
+        return text[:-1]
+    return text
+
+
+def resolve_input_text(
+    args: argparse.Namespace,
+    *,
+    stdin: Optional[object] = None,
+    clipboard_reader: Callable[[], str] = read_clipboard,
+) -> Tuple[str, str]:
+    """Resolve input text and source label ('arg', 'stdin', or 'clipboard')."""
+    if args.clipboard and args.text:
+        raise PicoCuValidationError(
+            "Cannot combine positional text arguments with --clipboard",
+            code="INVALID_ARGUMENT",
+        )
+
+    if args.clipboard:
+        raw = clipboard_reader()
+        text = raw if args.keep_newline else _strip_single_trailing_newline(raw)
+        source = "clipboard"
+    elif args.text:
+        text = " ".join(args.text)
+        source = "arg"
+    else:
+        in_stream = stdin if stdin is not None else sys.stdin
+        is_tty = getattr(in_stream, "isatty", lambda: True)()
+        if is_tty:
+            raise PicoCuValidationError(
+                "No input provided. Pass text as an argument, pipe via stdin, or use --clipboard.",
+                code="EMPTY_INPUT",
+            )
+        raw = in_stream.read()  # type: ignore[attr-defined]
+        text = raw if args.keep_newline else _strip_single_trailing_newline(raw)
+        source = "stdin"
+
+    if not text and not args.clear:
+        raise PicoCuValidationError(
+            f"Input from {source} is empty (use --clear if you intend to clear the field)",
+            code="EMPTY_INPUT",
+        )
+    return text, source
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pico-type",
+        description="Push UTF-8 text, long URLs, or clipboard content into the headset's currently focused field.",
+    )
+    parser.add_argument(
+        "text",
+        nargs="*",
+        help="Text to send (omit to read from stdin, or pass --clipboard)",
+    )
+    parser.add_argument(
+        "-c",
+        "--clipboard",
+        action="store_true",
+        help="Read text from the host clipboard (pbpaste / wl-paste / xclip / xsel / powershell)",
+    )
+    parser.add_argument(
+        "--clear",
+        action="store_true",
+        help="Clear existing content in the headset input field before typing",
+    )
+    parser.add_argument(
+        "--submit",
+        action="store_true",
+        help="Trigger IME enter/submit after injecting text",
+    )
+    parser.add_argument(
+        "--ref",
+        help="Optional @ref node handle (defaults to the headset's currently focused input box)",
+    )
+    parser.add_argument(
+        "--snapshot-id",
+        type=int,
+        default=None,
+        help="Snapshot ID corresponding to --ref (required when targeting by --ref)",
+    )
+    parser.add_argument(
+        "--url",
+        help=f"PicoCU HTTP base URL (overrides PICOCU_URL, default: {DEFAULT_PICOCU_URL})",
+    )
+    parser.add_argument(
+        "--token-file",
+        help="Path to Bearer token file (overrides PICOCU_TOKEN and PICOCU_TOKEN_FILE)",
+    )
+    parser.add_argument(
+        "--bridge-cmd",
+        help="Optional pluggable bridge command (overrides PICOCU_BRIDGE_CMD)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        help="HTTP timeout in seconds (overrides PICOCU_TIMEOUT)",
+    )
+    parser.add_argument(
+        "--insecure-tls",
+        action="store_true",
+        help="Disable TLS certificate verification for self-signed HTTPS LAN bridges",
+    )
+    parser.add_argument(
+        "--keep-newline",
+        action="store_true",
+        help="Preserve trailing newline when reading from stdin or clipboard",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print structured JSON response to stdout",
+    )
+    parser.add_argument(
+        "-q",
+        "--quiet",
+        action="store_true",
+        help="Suppress stdout output on success",
+    )
+    return parser
+
+
+def main(
+    argv: Optional[Sequence[str]] = None,
+    *,
+    stdin: Optional[object] = None,
+    clipboard_reader: Callable[[], str] = read_clipboard,
+) -> int:
+    parser = build_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    try:
+        text, source = resolve_input_text(args, stdin=stdin, clipboard_reader=clipboard_reader)
+    except PicoCuError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False), file=sys.stderr)
+        return 2
+    except Exception as exc:
+        print(json.dumps({"ok": False, "code": "INTERNAL_ERROR", "error": type(exc).__name__}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+    try:
+        client = PicoCuClient(
+            base_url=args.url,
+            token_file=args.token_file,
+            bridge_cmd=args.bridge_cmd,
+            timeout=args.timeout,
+            insecure_tls=args.insecure_tls,
+        )
+        resp = client.type_text(
+            text,
+            ref=args.ref,
+            snapshot_id=args.snapshot_id,
+            clear=bool(args.clear),
+            submit=bool(args.submit),
+        )
+    except PicoCuError as exc:
+        print(json.dumps(exc.to_dict(), ensure_ascii=False), file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(json.dumps({"ok": False, "code": "INTERNAL_ERROR", "error": type(exc).__name__}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+    ok = bool(resp.get("ok", True))
+    if not args.quiet:
+        if args.json:
+            out = dict(resp)
+            out.setdefault("source", source)
+            out.setdefault("chars", len(text))
+            print(json.dumps(out, ensure_ascii=False, indent=2))
+        else:
+            status_word = "Sent" if ok else "Failed"
+            detail = resp.get("detail") or ""
+            suffix = f" ({detail})" if detail else ""
+            print(f"{status_word} {len(text)} chars from {source}{suffix}")
+
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

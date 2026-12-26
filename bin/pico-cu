@@ -1,0 +1,3305 @@
+#!/usr/bin/env python3
+"""
+pico-cu: Cross-app Computer Use CLI for PICO OS / Android XR headsets (and Android 12+ emulators).
+
+Talks to the on-device PicoCU AccessibilityService (dev.lethewind.picocu) over:
+  1. Authenticated ADB loopback port-forwarding (127.0.0.1:18765 + Bearer Token), OR
+  2. Authenticated RFC1918 LAN bridge (0.0.0.0:18768 + Bearer Token + V2 HMAC UDP 18769 discovery).
+
+Targets & transports (direct local ADB / LAN by default — zero SSH required):
+  - --target pico      (Default: direct local ADB first, seamless fallback to LAN 18768 when ADB is offline)
+  - --target pico-lan  (Direct local LAN 18768 + UDP 18769 discovery, zero ADB dependency)
+  - --target emulator  (Direct local Android emulator via ADB)
+  - --target local     (Direct local ADB or local LAN; ignores relay settings)
+
+Optional remote SSH relay plugin (disabled by default):
+  Set PICOCU_RELAY_HOST=relay-host (or pass --relay-host relay-host) to route ADB/LAN calls
+  through a remote SSH Windows/PowerShell relay host. Optional env vars:
+    PICOCU_CONFIG_DIR        (defaults to $XDG_CONFIG_HOME/picocu or ~/.config/picocu)
+    PICOCU_ADB_BIN           (local adb executable, default: adb)
+    PICOCU_DEVICE_FILTER     (optional substring filter against `adb devices -l`)
+    PICOCU_RELAY_HOST        (optional SSH relay host alias, e.g. relay-host; empty = direct local)
+    PICOCU_RELAY_SSH_CONFIG  (optional custom ssh_config path for the relay)
+    PICOCU_RELAY_ADB         (adb binary on relay host, default: adb)
+    PICOCU_RELAY_CURL        (curl binary on relay host, default: curl.exe)
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import hmac
+import http.client
+import json
+import math
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any, Iterable
+
+def resolve_default_config_dir() -> Path:
+    env_dir = os.environ.get("PICOCU_CONFIG_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
+    if xdg:
+        return Path(xdg).expanduser() / "picocu"
+    return Path.home() / ".config" / "picocu"
+
+
+DEFAULT_CONFIG_DIR = resolve_default_config_dir()
+DEFAULT_ADB_BIN = os.environ.get("PICOCU_ADB_BIN", "adb").strip() or "adb"
+DEFAULT_DEVICE_FILTER = os.environ.get("PICOCU_DEVICE_FILTER", "").strip()
+DEFAULT_RELAY_HOST = os.environ.get("PICOCU_RELAY_HOST", "").strip()
+DEFAULT_RELAY_SSH_CONFIG = os.environ.get("PICOCU_RELAY_SSH_CONFIG", "").strip()
+DEFAULT_RELAY_ADB = os.environ.get("PICOCU_RELAY_ADB", "adb").strip() or "adb"
+DEFAULT_RELAY_CURL = os.environ.get("PICOCU_RELAY_CURL", "curl.exe").strip() or "curl.exe"
+DEFAULT_TOKEN_FILE = os.environ.get(
+    "PICOCU_TOKEN_FILE", str(DEFAULT_CONFIG_DIR / "picocu.token")
+)
+DEFAULT_LAN_ENDPOINT_FILE = os.environ.get(
+    "PICOCU_LAN_ENDPOINT_FILE",
+    str(DEFAULT_CONFIG_DIR / ".last_lan_endpoint"),
+)
+DEFAULT_SNAPSHOT_FILE = os.environ.get(
+    "PICOCU_SNAPSHOT_FILE",
+    str(DEFAULT_CONFIG_DIR / ".last_tree_snapshot"),
+)
+COMPACT_SNAPSHOT_RE = re.compile(r"^#\s*Snapshot\s+(\d+)\b", re.MULTILINE)
+
+DEVICE_PORT = 18765
+LAN_DEVICE_PORT = 18768
+DISCOVERY_UDP_PORT = 18769
+DISCOVERY_PROBE_V2_PREFIX = "PICOCU_DISCOVER_V2:"
+
+# Structured ADB failure exit codes returned by PowerShell wrappers
+EXIT_ADB_NO_DEVICE = 10
+EXIT_ADB_FORWARD_FAILED = 11
+EXIT_ADB_BRIDGE_UNREACHABLE = 12
+ADB_UNAVAILABLE_EXIT_CODES = {
+    EXIT_ADB_NO_DEVICE,
+    EXIT_ADB_FORWARD_FAILED,
+    EXIT_ADB_BRIDGE_UNREACHABLE,
+}
+
+HOST_PORT_BY_TARGET = {
+    "pico": 18765,
+    "pico-lan": 18768,
+    "emulator": 18766,
+    "local": 18767,
+}
+PKG_NAME = "dev.lethewind.picocu"
+SERVICE_COMPONENT = "dev.lethewind.picocu/dev.lethewind.picocu.PicoAccessibilityService"
+TOKEN_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+BEARER_REDACT_RE = re.compile(r"(Bearer\s+)[0-9A-Za-z._~+/=-]{8,}", re.IGNORECASE)
+
+# Clipboard sanitization patterns (COP-06): strip NUL, ANSI/VT escape sequences, and Unicode BiDi controls
+_ANSI_OSC_RE = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+_ANSI_DCS_RE = re.compile(r"\x1b[PX^_][^\x1b]*\x1b\\")
+_ANSI_CSI_RE = re.compile(r"(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]")
+_ANSI_ESC2_RE = re.compile(r"\x1b[@-Z\\-_]")
+_BIDI_CONTROL_RE = re.compile(r"[\u202a-\u202e\u2066-\u2069\u200e\u200f\u061c]")
+_UNSAFE_CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
+
+
+def sanitize_clipboard_text(text: str) -> str:
+    """Strip NUL, ANSI/terminal control sequences, and Unicode BiDi overrides before clipboard write."""
+    if not text:
+        return ""
+    cleaned = text.replace("\x00", "")
+    cleaned = _ANSI_OSC_RE.sub("", cleaned)
+    cleaned = _ANSI_DCS_RE.sub("", cleaned)
+    cleaned = _ANSI_CSI_RE.sub("", cleaned)
+    cleaned = _ANSI_ESC2_RE.sub("", cleaned)
+    cleaned = _BIDI_CONTROL_RE.sub("", cleaned)
+    cleaned = _UNSAFE_CTRL_RE.sub("", cleaned)
+    return cleaned
+
+
+def _clipboard_write_candidates(system_name: str | None = None) -> list[list[str]]:
+    sys_name = (system_name or platform.system() or "").strip().lower()
+    if sys_name == "darwin":
+        return [["pbcopy"]]
+    if sys_name == "windows":
+        return [["clip"]]
+    candidates: list[list[str]] = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append(["wl-copy"])
+    candidates.extend(
+        [
+            ["xclip", "-selection", "clipboard"],
+            ["xsel", "--clipboard", "--input"],
+            ["wl-copy"],
+        ]
+    )
+    return candidates
+
+
+def write_host_clipboard(
+    text: str,
+    *,
+    system_name: str | None = None,
+    which_fn: Any = shutil.which,
+    run_fn: Any = subprocess.run,
+) -> str:
+    """Write sanitized UTF-8 text to host system clipboard without executing or opening it."""
+    errors: list[str] = []
+    found_any = False
+    payload = text.encode("utf-8")
+    for cmd in _clipboard_write_candidates(system_name=system_name):
+        if not which_fn(cmd[0]):
+            continue
+        found_any = True
+        try:
+            proc = run_fn(
+                cmd,
+                input=payload,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5,
+                check=False,
+            )
+            if proc.returncode == 0:
+                return cmd[0]
+            err = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            errors.append("{} rc={}: {}".format(cmd[0], proc.returncode, err or "failed"))
+        except Exception as exc:
+            errors.append("{}: {}".format(cmd[0], exc))
+    if not found_any:
+        raise PicoCuError(
+            "No supported clipboard writer found (tried pbcopy, wl-copy, xclip, xsel, clip). "
+            "Use --stdout-only to print sanitized items to stdout instead."
+        )
+    raise PicoCuError("Failed to write host clipboard ({})".format("; ".join(errors)))
+
+
+ZOOM_MIN_SIDE = 16
+ZOOM_MAX_SIDE = 4096
+
+
+def parse_zoom_region(raw: str) -> str:
+    """Validate and normalize --zoom x,y,w,h (4 integers with x,y >= 0 and 16 <= w,h <= 4096)."""
+    parts = [p.strip() for p in (raw or "").split(",")]
+    if len(parts) != 4:
+        raise PicoCuError("--zoom must have 4 comma-separated integers: x,y,w,h")
+    vals: list[int] = []
+    for p in parts:
+        if not re.fullmatch(r"[+-]?\d+", p):
+            raise PicoCuError("Invalid integer in --zoom (must be integer pixels): {!r}".format(p))
+        vals.append(int(p))
+    x, y, w, h = vals
+    if x < 0 or y < 0:
+        raise PicoCuError("--zoom requires x >= 0 and y >= 0")
+    if not (ZOOM_MIN_SIDE <= w <= ZOOM_MAX_SIDE) or not (ZOOM_MIN_SIDE <= h <= ZOOM_MAX_SIDE):
+        raise PicoCuError(
+            "--zoom requires {} <= w,h <= {} (got w={}, h={})".format(
+                ZOOM_MIN_SIDE, ZOOM_MAX_SIDE, w, h
+            )
+        )
+    return "{},{},{},{}".format(x, y, w, h)
+
+# Explicit proxy-disabled urllib opener so local/LAN requests never route through system HTTP proxies
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+class PicoCuError(RuntimeError):
+    pass
+
+
+class SubprocessTimeoutError(PicoCuError):
+    """Raised when an external subprocess (ssh/scp/adb) times out without leaking command/secrets."""
+
+
+class AdbUnavailableError(PicoCuError):
+    """Raised when ADB cannot reach the target device (eligible for auto LAN fallback)."""
+
+
+def _mask_ip(ip: str | None) -> str:
+    if not ip:
+        return "<unknown>"
+    parts = ip.strip().split(".")
+    if len(parts) == 4 and all(p.isdigit() for p in parts):
+        return "{}.{}.*.*".format(parts[0], parts[1])
+    return "<lan-device>"
+
+
+def _mask_token(token: str | None) -> str:
+    if not token:
+        return "<unset>"
+    if len(token) <= 12:
+        return "••••••"
+    return "{}••••••{}".format(token[:6], token[-6:])
+
+
+def _redact_secrets(text: str, secrets_list: Iterable[str | None] = ()) -> str:
+    out = text or ""
+    for sec in secrets_list:
+        if sec and len(sec) >= 8:
+            out = out.replace(sec, _mask_token(sec))
+    out = BEARER_REDACT_RE.sub(r"\1<redacted>", out)
+    return out
+
+
+def default_token_file_for_target(target: str) -> Path:
+    env_override = os.environ.get("PICOCU_TOKEN_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    cfg_dir = resolve_default_config_dir()
+    if target in ("pico", "pico-lan"):
+        return cfg_dir / "picocu.token"
+    safe_target = re.sub(r"[^a-zA-Z0-9_-]", "_", target)
+    return cfg_dir / "picocu-{}.token".format(safe_target)
+
+
+def default_endpoint_file_for_target(target: str) -> Path:
+    env_override = os.environ.get("PICOCU_LAN_ENDPOINT_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    cfg_dir = resolve_default_config_dir()
+    if target in ("pico", "pico-lan"):
+        return cfg_dir / ".last_lan_endpoint"
+    safe_target = re.sub(r"[^a-zA-Z0-9_-]", "_", target)
+    return cfg_dir / ".last_lan_endpoint.{}".format(safe_target)
+
+
+def default_snapshot_file_for_target(target: str) -> Path:
+    env_override = os.environ.get("PICOCU_SNAPSHOT_FILE", "").strip()
+    if env_override:
+        return Path(env_override).expanduser()
+    cfg_dir = resolve_default_config_dir()
+    if target in ("pico", "pico-lan"):
+        return cfg_dir / ".last_tree_snapshot"
+    safe_target = re.sub(r"[^a-zA-Z0-9_-]", "_", target)
+    return cfg_dir / ".last_tree_snapshot.{}".format(safe_target)
+
+
+def save_last_snapshot_id(snapshot_file: str | Path, snapshot_id: int) -> None:
+    payload = {
+        "snapshotId": int(snapshot_id),
+        "recordedAt": int(time.time()),
+    }
+    _write_secret_file(Path(snapshot_file), json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def load_last_snapshot_id(snapshot_file: str | Path | None = None) -> int | None:
+    p = Path(snapshot_file or DEFAULT_SNAPSHOT_FILE)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            sid = data.get("snapshotId")
+            if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0:
+                return sid
+    except Exception:
+        return None
+    return None
+
+
+def extract_snapshot_id_from_tree(body: bytes, is_json: bool) -> int | None:
+    text = body.decode("utf-8", errors="replace")
+    if is_json:
+        try:
+            obj = json.loads(text)
+            if isinstance(obj, dict):
+                sid = obj.get("snapshotId")
+                if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0:
+                    return sid
+        except Exception:
+            return None
+        return None
+    m = COMPACT_SNAPSHOT_RE.search(text)
+    if m:
+        try:
+            sid = int(m.group(1))
+            return sid if sid > 0 else None
+        except ValueError:
+            return None
+    return None
+
+
+def _write_secret_file(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    finally:
+        try:
+            os.chmod(str(path), 0o600)
+        except OSError:
+            pass
+
+
+def compute_file_sha256(file_path: str | Path) -> tuple[str, int]:
+    h = hashlib.sha256()
+    total = 0
+    with open(str(file_path), "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+            total += len(chunk)
+    return h.hexdigest().lower(), total
+
+
+def compute_upload_timeout(size_bytes: int, requested_timeout: int = 60) -> int:
+    size_mb = math.ceil(max(0, int(size_bytes)) / (1024 * 1024))
+    dynamic = max(120, int(size_mb * 4 + 60))
+    return max(dynamic, int(requested_timeout) + 20)
+
+
+def compute_discovery_hmac(token: str, nonce: str, port: int, device_ip: str) -> str:
+    msg = "picocu-discover:{}:{}:{}".format(
+        nonce.strip().lower(), device_ip.strip().lower(), int(port)
+    ).encode("utf-8")
+    return hmac.new(token.encode("utf-8"), msg, hashlib.sha256).hexdigest().lower()
+
+
+def load_lan_token(token_file: str | Path | None = None) -> str | None:
+    env_tok = os.environ.get("PICOCU_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    p = Path(token_file or DEFAULT_TOKEN_FILE)
+    if p.is_file():
+        tok = p.read_text(encoding="utf-8").strip()
+        if tok:
+            return tok
+    return None
+
+
+def build_auth_headers(token: str | None) -> dict[str, str]:
+    if not token:
+        return {}
+    return {"Authorization": "Bearer {}".format(token)}
+
+
+def save_lan_endpoint(endpoint_file: str | Path, device: dict[str, Any]) -> None:
+    payload = {
+        "host": device["host"],
+        "port": int(device.get("port", LAN_DEVICE_PORT)),
+        "model": device.get("model"),
+        "version": device.get("version"),
+        "sdkInt": device.get("sdkInt"),
+        "discoveredAt": int(time.time()),
+    }
+    _write_secret_file(Path(endpoint_file), json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+
+
+def load_lan_endpoint(endpoint_file: str | Path | None = None) -> dict[str, Any] | None:
+    p = Path(endpoint_file or DEFAULT_LAN_ENDPOINT_FILE)
+    if not p.is_file():
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("host"):
+            port = data.get("port", LAN_DEVICE_PORT)
+            if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+                return None
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def parse_discovery_entries(
+    raw_entries: list[dict[str, Any]],
+    expected_nonce: str | None = None,
+    token: str | None = None,
+) -> list[dict[str, Any]]:
+    by_host: dict[str, dict[str, Any]] = {}
+    norm_nonce = expected_nonce.strip().lower() if expected_nonce else None
+
+    for item in raw_entries:
+        if not isinstance(item, dict):
+            continue
+        host = str(item.get("host") or "").strip()
+        payload = item.get("payload")
+        if isinstance(payload, str):
+            try:
+                payload = json.loads(payload)
+            except Exception:
+                continue
+        if not host or not isinstance(payload, dict):
+            continue
+        if payload.get("ok") is not True or payload.get("service") != "picocu":
+            continue
+
+        raw_port = payload.get("port", LAN_DEVICE_PORT)
+        if isinstance(raw_port, bool):
+            continue
+        try:
+            port = int(raw_port)
+        except (TypeError, ValueError):
+            continue
+        if not (1 <= port <= 65535):
+            continue
+
+        if norm_nonce is not None:
+            echo = str(payload.get("challengeEcho") or "").strip().lower()
+            if echo != norm_nonce:
+                continue
+
+        # Anti-relay binding: payload deviceIp MUST exactly match the UDP packet source IP
+        payload_ip = str(payload.get("deviceIp") or "").strip().lower()
+        if not payload_ip or payload_ip != host.lower():
+            continue
+
+        verified = False
+        if token:
+            if not norm_nonce:
+                continue
+            cand_hmac = payload.get("hmac")
+            if not isinstance(cand_hmac, str) or not cand_hmac.strip():
+                continue
+            expected_hmac = compute_discovery_hmac(token, norm_nonce, port, host)
+            if not hmac.compare_digest(cand_hmac.strip().lower(), expected_hmac):
+                continue
+            verified = True
+
+        entry = {
+            "host": host,
+            "hostMasked": _mask_ip(host),
+            "port": port,
+            "version": str(payload.get("version") or ""),
+            "model": str(payload.get("model") or ""),
+            "sdkInt": payload.get("sdkInt"),
+            "serviceConnected": bool(payload.get("serviceConnected", False)),
+            "authenticated": verified,
+        }
+        prev = by_host.get(host)
+        if prev is None or (entry["serviceConnected"] and not prev["serviceConnected"]):
+            by_host[host] = entry
+
+    devices = list(by_host.values())
+    devices.sort(key=lambda d: (not d["serviceConnected"], d["host"]))
+    return devices
+
+
+def redact_device_for_output(device: dict[str, Any], show_ip: bool = False) -> dict[str, Any]:
+    out = {
+        "hostMasked": device.get("hostMasked") or _mask_ip(device.get("host")),
+        "port": device.get("port", LAN_DEVICE_PORT),
+        "version": device.get("version"),
+        "model": device.get("model"),
+        "sdkInt": device.get("sdkInt"),
+        "serviceConnected": device.get("serviceConnected"),
+        "authenticated": bool(device.get("authenticated", False)),
+    }
+    if show_ip and device.get("host"):
+        out["host"] = device["host"]
+    return out
+
+
+def _run_subprocess_safe(
+    cmd: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    timeout: int = 40,
+    label: str = "subprocess",
+    secrets_to_redact: Iterable[str | None] = (),
+) -> tuple[int, bytes, bytes]:
+    """
+    Executes subprocess.run and ensures TimeoutExpired / CalledProcessError never
+    leak raw command-line arguments or Bearer tokens in tracebacks or error messages.
+    """
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=input_bytes,
+            capture_output=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, (proc.stdout or b""), (proc.stderr or b"")
+    except subprocess.TimeoutExpired:
+        raise SubprocessTimeoutError(
+            "{} timed out after {}s".format(label, timeout)
+        ) from None
+    except subprocess.CalledProcessError as e:
+        raw_err = ""
+        if isinstance(e.stderr, bytes):
+            raw_err = e.stderr.decode("utf-8", errors="replace")
+        elif isinstance(e.stderr, str):
+            raw_err = e.stderr
+        safe_err = _redact_secrets(raw_err.strip(), secrets_to_redact)
+        raise PicoCuError(
+            "{} failed (rc={}): {}".format(label, e.returncode, safe_err or "process error")
+        ) from None
+    except OSError as e:
+        raise PicoCuError("{} failed to start: {}".format(label, e)) from None
+
+
+def _relay_ssh_base_args(ssh_config: str | None = None) -> list[str]:
+    cfg = (ssh_config if ssh_config is not None else os.environ.get("PICOCU_RELAY_SSH_CONFIG", "")).strip()
+    args: list[str] = []
+    if cfg:
+        args.extend(["-F", cfg])
+    args.extend(["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"])
+    return args
+
+
+def _run_relay_ps(
+    script: str,
+    *,
+    relay_host: str | None = None,
+    ssh_config: str | None = None,
+    timeout: int = 40,
+    secrets_to_redact: Iterable[str | None] = (),
+) -> tuple[int, str, str]:
+    """
+    Optional RelayTransport helper: executes a PowerShell script on a user-configured SSH relay
+    by streaming it via STDIN (`powershell -NoProfile -NonInteractive -Command -`), NEVER via
+    -EncodedCommand or command-line arguments, preventing token exposure in process listings.
+    """
+    host = (relay_host if relay_host is not None else os.environ.get("PICOCU_RELAY_HOST", "")).strip()
+    if not host:
+        raise PicoCuError("Remote relay is disabled; set PICOCU_RELAY_HOST or --relay-host to enable it")
+
+    script_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
+    stdin_payload = (
+        "$__p='{}';"
+        "& ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__p))))\n"
+    ).format(script_b64).encode("ascii")
+
+    cmd = (
+        ["ssh"]
+        + _relay_ssh_base_args(ssh_config)
+        + [host, "powershell -NoProfile -NonInteractive -Command -"]
+    )
+    rc, stdout_b, stderr_b = _run_subprocess_safe(
+        cmd,
+        input_bytes=stdin_payload,
+        timeout=timeout,
+        label="relay SSH/PowerShell",
+        secrets_to_redact=secrets_to_redact,
+    )
+    stdout = stdout_b.decode("utf-8", errors="replace")
+    stderr = stderr_b.decode("utf-8", errors="replace")
+
+    adb_status = _extract_marker(stdout, "===ADB_STATUS===", "===ADB_STATUS_END===")
+    if adb_status in ("NO_DEVICE", "FORWARD_FAILED", "BRIDGE_UNREACHABLE") or rc in ADB_UNAVAILABLE_EXIT_CODES:
+        raise AdbUnavailableError(
+            "ADB unavailable on relay host (status={}, rc={})".format(adb_status or "UNKNOWN", rc)
+        )
+
+    if rc != 0 and "===PICOCU_START===" not in stdout:
+        err_text = _redact_secrets(stderr.strip() or stdout.strip(), secrets_to_redact)
+        raise PicoCuError(
+            "relay SSH/PowerShell failed (rc={}): {}".format(rc, err_text)
+        )
+    return rc, stdout, stderr
+
+
+def _scp_to_relay(
+    local_path: str | Path,
+    remote_rel_name: str,
+    *,
+    relay_host: str | None = None,
+    ssh_config: str | None = None,
+    timeout: int = 120,
+) -> None:
+    host = (relay_host if relay_host is not None else os.environ.get("PICOCU_RELAY_HOST", "")).strip()
+    if not host:
+        raise PicoCuError("Remote relay is disabled; set PICOCU_RELAY_HOST or --relay-host to enable it")
+    cmd = (
+        ["scp"]
+        + _relay_ssh_base_args(ssh_config)
+        + [str(local_path), "{}:{}".format(host, remote_rel_name)]
+    )
+    rc, stdout_b, stderr_b = _run_subprocess_safe(
+        cmd,
+        timeout=timeout,
+        label="scp to relay",
+    )
+    if rc != 0:
+        stderr = stderr_b.decode("utf-8", errors="replace").strip()
+        stdout = stdout_b.decode("utf-8", errors="replace").strip()
+        raise PicoCuError("scp to relay failed (rc={}): {}".format(rc, stderr or stdout))
+
+
+def _cleanup_relay_temp_file(
+    remote_rel_name: str,
+    *,
+    relay_host: str | None = None,
+    ssh_config: str | None = None,
+) -> None:
+    safe_name = remote_rel_name.replace("'", "''")
+    ps = "Remove-Item -Force -ErrorAction SilentlyContinue (Join-Path $HOME '{}')".format(safe_name)
+    try:
+        _run_relay_ps(ps, relay_host=relay_host, ssh_config=ssh_config, timeout=15)
+    except Exception:
+        pass
+
+
+def _ps_resolve_serial_snippet(
+    target: str,
+    explicit_serial: str | None,
+    device_filter: str | None = None,
+) -> str:
+    if explicit_serial:
+        safe = explicit_serial.replace("'", "''")
+        return (
+            "$serial = '{}'\n"
+            "$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "$state = (& $adb -s $serial get-state 2>$null | Select-Object -First 1)\n"
+            "$__adbRc = $LASTEXITCODE\n"
+            "$ErrorActionPreference = $__prevEap\n"
+            "if ($__adbRc -ne 0 -or ($state + '').Trim() -ne 'device') {{\n"
+            "    Write-Output '===PICOCU_START==='\n"
+            "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
+            "    exit {}\n"
+            "}}"
+        ).format(safe, EXIT_ADB_NO_DEVICE)
+
+    filt = (device_filter if device_filter is not None else os.environ.get("PICOCU_DEVICE_FILTER", "")).strip()
+    if filt:
+        safe_filt = filt.replace("'", "''")
+        return (
+            "$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "$serial = (& $adb devices -l 2>$null | Select-String -SimpleMatch '{}' | "
+            "Where-Object {{ $_ -match '\\sdevice\\s' }} | "
+            "ForEach-Object {{ ($_ -split '\\s+')[0] }} | Select-Object -First 1)\n"
+            "$ErrorActionPreference = $__prevEap\n"
+            "if (-not $serial) {{\n"
+            "    Write-Output '===PICOCU_START==='\n"
+            "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
+            "    exit {}\n"
+            "}}"
+        ).format(safe_filt, EXIT_ADB_NO_DEVICE)
+
+    if target == "emulator":
+        return (
+            "$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+            "$lines = @(& $adb devices -l 2>$null | Where-Object {{ $_ -match '\\sdevice(\\s|$)' }})\n"
+            "$emu = ($lines | Where-Object {{ $_ -match '^emulator-|sdk_gphone|emulator' }} | Select-Object -First 1)\n"
+            "if (-not $emu -and $lines.Count -eq 1) {{ $emu = $lines[0] }}\n"
+            "$serial = if ($emu) {{ ($emu -split '\\s+')[0] }} else {{ '' }}\n"
+            "$ErrorActionPreference = $__prevEap\n"
+            "if (-not $serial) {{\n"
+            "    Write-Output '===PICOCU_START==='\n"
+            "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
+            "    exit {}\n"
+            "}}"
+        ).format(EXIT_ADB_NO_DEVICE)
+
+    return (
+        "$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+        "$lines = @(& $adb devices -l 2>$null | Where-Object {{ $_ -match '\\sdevice(\\s|$)' }})\n"
+        "$picoLine = ($lines | Where-Object {{ $_ -match '(?i)pico' }} | Select-Object -First 1)\n"
+        "if ($picoLine) {{ $serial = ($picoLine -split '\\s+')[0] }} "
+        "elseif ($lines.Count -eq 1) {{ $serial = ($lines[0] -split '\\s+')[0] }} "
+        "else {{ $serial = '' }}\n"
+        "$ErrorActionPreference = $__prevEap\n"
+        "if (-not $serial) {{\n"
+        "    Write-Output '===PICOCU_START==='\n"
+        "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
+        "    exit {}\n"
+        "}}"
+    ).format(EXIT_ADB_NO_DEVICE)
+
+
+def resolve_local_adb_serial(
+    target: str,
+    explicit_serial: str | None = None,
+    *,
+    adb_bin: str | None = None,
+    device_filter: str | None = None,
+    timeout: int = 10,
+) -> str | None:
+    """Resolve target ADB device serial locally using explicit --serial or `adb devices -l` probing."""
+    if explicit_serial:
+        return explicit_serial
+    bin_path = (adb_bin or os.environ.get("PICOCU_ADB_BIN", "adb") or "adb").strip()
+    try:
+        rc, out_b, _ = _run_subprocess_safe([bin_path, "devices", "-l"], timeout=timeout, label="adb devices")
+    except (SubprocessTimeoutError, PicoCuError):
+        raise AdbUnavailableError("Local adb devices failed or timed out") from None
+    if rc != 0:
+        raise AdbUnavailableError("Local adb devices failed (rc={})".format(rc))
+
+    online: list[tuple[str, str]] = []
+    for raw_line in out_b.decode("utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("List of devices"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[1] == "device":
+            online.append((parts[0], line))
+
+    if not online:
+        raise AdbUnavailableError("No online local ADB device detected")
+
+    filt = (device_filter if device_filter is not None else os.environ.get("PICOCU_DEVICE_FILTER", "")).strip()
+    if filt:
+        matched = [s for s, ln in online if filt.lower() in ln.lower()]
+        if matched:
+            return matched[0]
+        raise AdbUnavailableError("No local ADB device matched filter {!r}".format(filt))
+
+    if target == "emulator":
+        emus = [s for s, ln in online if s.startswith("emulator-") or "emulator" in ln.lower() or "sdk_gphone" in ln.lower()]
+        if emus:
+            return emus[0]
+        if len(online) == 1:
+            return online[0][0]
+        raise AdbUnavailableError("No emulator detected among multiple ADB devices; specify --serial")
+
+    if len(online) == 1:
+        return online[0][0]
+
+    pico_matches = [s for s, ln in online if "pico" in ln.lower()]
+    if len(pico_matches) == 1:
+        return pico_matches[0]
+    raise AdbUnavailableError(
+        "Multiple local ADB devices detected ({}); specify --serial <id> or PICOCU_DEVICE_FILTER".format(
+            ", ".join(s for s, _ in online)
+        )
+    )
+
+
+def _extract_marker(text: str, start: str, end: str) -> str:
+    i = text.find(start)
+    if i < 0:
+        return ""
+    i += len(start)
+    j = text.find(end, i)
+    if j < 0:
+        return text[i:].strip()
+    return text[i:j].strip()
+
+
+def _parse_headers(raw: bytes) -> dict[str, str]:
+    text = raw.decode("iso-8859-1", errors="replace")
+    headers: dict[str, str] = {}
+    for line in text.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            headers[k.strip().lower()] = v.strip()
+    return headers
+
+
+def _extract_token_from_prefs_xml(xml_text: str) -> str | None:
+    try:
+        root = ET.fromstring(xml_text.strip())
+    except ET.ParseError:
+        return None
+    for elem in root.findall("string"):
+        if elem.attrib.get("name") == "lan_bearer_token" and elem.text:
+            cand = elem.text.strip().lower()
+            if TOKEN_HEX_RE.match(cand):
+                return cand
+    return None
+
+
+def discover_lan_devices(
+    target: str = "pico-lan",
+    timeout: float = 3.0,
+    discovery_port: int = DISCOVERY_UDP_PORT,
+    token: str | None = None,
+    relay_host: str | None = None,
+    relay_ssh_config: str | None = None,
+) -> list[dict[str, Any]]:
+    timeout = max(0.5, min(float(timeout), 15.0))
+    nonce = secrets.token_hex(16)
+    probe_text = DISCOVERY_PROBE_V2_PREFIX + nonce
+
+    effective_relay = None if target == "local" else (
+        (relay_host if relay_host is not None else os.environ.get("PICOCU_RELAY_HOST", "")).strip() or None
+    )
+
+    if not effective_relay:
+        raw_entries: list[dict[str, Any]] = []
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            sock.settimeout(0.25)
+            probe = probe_text.encode("utf-8")
+            for dest in ("255.255.255.255", "127.0.0.1"):
+                try:
+                    sock.sendto(probe, (dest, discovery_port))
+                except OSError:
+                    pass
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                try:
+                    data, addr = sock.recvfrom(4096)
+                    raw_entries.append({
+                        "host": addr[0],
+                        "payload": data.decode("utf-8", errors="replace"),
+                    })
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+        finally:
+            sock.close()
+        return parse_discovery_entries(raw_entries, expected_nonce=nonce, token=token)
+
+    timeout_ms = int(timeout * 1000)
+    ps = f"""
+$ErrorActionPreference = 'Stop'
+$port = {int(discovery_port)}
+$probe = [Text.Encoding]::UTF8.GetBytes('{probe_text}')
+$udp = New-Object System.Net.Sockets.UdpClient
+$udp.EnableBroadcast = $true
+$udp.Client.ReceiveTimeout = 250
+$targets = New-Object System.Collections.Generic.HashSet[string]
+[void]$targets.Add('255.255.255.255')
+try {{
+    foreach ($ni in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {{
+        if ($ni.OperationalStatus -ne 'Up') {{ continue }}
+        if ($ni.NetworkInterfaceType -eq 'Loopback') {{ continue }}
+        $props = $ni.GetIPProperties()
+        foreach ($ua in $props.UnicastAddresses) {{
+            if ($ua.Address.AddressFamily -eq [System.Net.Sockets.AddressFamily]::InterNetwork -and $ua.IPv4Mask) {{
+                $ipBytes = $ua.Address.GetAddressBytes()
+                $maskBytes = $ua.IPv4Mask.GetAddressBytes()
+                $bcast = New-Object byte[] 4
+                for ($i = 0; $i -lt 4; $i++) {{
+                    $bcast[$i] = ($ipBytes[$i] -bor (255 -bxor $maskBytes[$i]))
+                }}
+                $bcastIp = (New-Object System.Net.IPAddress (,$bcast)).IPAddressToString
+                [void]$targets.Add($bcastIp)
+            }}
+        }}
+    }}
+}} catch {{}}
+
+$found = New-Object System.Collections.ArrayList
+try {{
+    foreach ($t in $targets) {{
+        try {{
+            $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($t), $port)
+            [void]$udp.Send($probe, $probe.Length, $ep)
+        }} catch {{}}
+    }}
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $resent = $false
+    while ($sw.ElapsedMilliseconds -lt {timeout_ms}) {{
+        if ((-not $resent) -and ($sw.ElapsedMilliseconds -ge 600) -and ($found.Count -eq 0)) {{
+            $resent = $true
+            foreach ($t in $targets) {{
+                try {{
+                    $ep = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Parse($t), $port)
+                    [void]$udp.Send($probe, $probe.Length, $ep)
+                }} catch {{}}
+            }}
+        }}
+        try {{
+            $remoteEp = New-Object System.Net.IPEndPoint([System.Net.IPAddress]::Any, 0)
+            $bytes = $udp.Receive([ref]$remoteEp)
+            $txt = [Text.Encoding]::UTF8.GetString($bytes)
+            [void]$found.Add(@{{ host = $remoteEp.Address.IPAddressToString; payload = $txt }})
+        }} catch [System.Net.Sockets.SocketException] {{
+            # timeout tick
+        }}
+    }}
+}} finally {{
+    $udp.Close()
+}}
+$jsonArr = ConvertTo-Json -InputObject @($found) -Compress -Depth 4
+if (-not $jsonArr) {{ $jsonArr = '[]' }}
+$b64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($jsonArr))
+Write-Output '===PICOCU_START==='
+Write-Output "===DISC_B64===$b64===DISC_END==="
+"""
+    _, raw, _ = _run_relay_ps(
+        ps,
+        relay_host=effective_relay,
+        ssh_config=relay_ssh_config,
+        timeout=int(timeout) + 15,
+    )
+    b64 = _extract_marker(raw, "===DISC_B64===", "===DISC_END===")
+    if not b64:
+        return []
+    decoded = json.loads(base64.b64decode(b64).decode("utf-8", errors="replace"))
+    if isinstance(decoded, dict):
+        decoded = [decoded]
+    return parse_discovery_entries(decoded, expected_nonce=nonce, token=token)
+
+
+class Transport:
+    def __init__(
+        self,
+        target: str,
+        serial: str | None = None,
+        transport: str = "auto",
+        lan_host: str | None = None,
+        lan_port: int = LAN_DEVICE_PORT,
+        token_file: str | Path | None = None,
+        endpoint_file: str | Path | None = None,
+        snapshot_file: str | Path | None = None,
+        relay_host: str | None = None,
+        relay_ssh_config: str | None = None,
+        relay_adb: str | None = None,
+        relay_curl: str | None = None,
+        adb_bin: str | None = None,
+    ):
+        self.target = target
+        self.serial = serial
+        self.transport = transport
+        self.lan_host = lan_host
+        self.lan_port = lan_port
+        self.token_file = Path(token_file) if token_file is not None else default_token_file_for_target(target)
+        self.endpoint_file = (
+            Path(endpoint_file) if endpoint_file is not None else default_endpoint_file_for_target(target)
+        )
+        self.snapshot_file = (
+            Path(snapshot_file) if snapshot_file is not None else default_snapshot_file_for_target(target)
+        )
+        self.host_port = HOST_PORT_BY_TARGET.get(target, 18765)
+        self.last_used_transport: str | None = None
+        if target == "local":
+            self.relay_host: str | None = None
+        else:
+            raw_relay = relay_host if relay_host is not None else os.environ.get("PICOCU_RELAY_HOST", "")
+            self.relay_host = raw_relay.strip() or None
+        self.relay_ssh_config: str | None = (
+            relay_ssh_config if relay_ssh_config is not None else os.environ.get("PICOCU_RELAY_SSH_CONFIG", "")
+        ).strip() or None
+        self.relay_adb: str = (relay_adb or os.environ.get("PICOCU_RELAY_ADB", "adb") or "adb").strip()
+        self.relay_curl: str = (relay_curl or os.environ.get("PICOCU_RELAY_CURL", "curl.exe") or "curl.exe").strip()
+        self.adb_bin: str = (adb_bin or os.environ.get("PICOCU_ADB_BIN", "adb") or "adb").strip()
+
+    @property
+    def uses_relay(self) -> bool:
+        return bool(self.relay_host) and self.target != "local"
+
+    def effective_mode(self) -> str:
+        if self.target == "pico-lan":
+            return "lan"
+        if self.transport == "lan":
+            return "lan"
+        if self.transport == "adb":
+            return "adb"
+        if self.target == "pico":
+            return "auto"
+        return "adb"
+
+    def resolve_lan_endpoint(self, force_discover: bool = False) -> tuple[str, int]:
+        if self.lan_host:
+            return self.lan_host, self.lan_port
+        if not force_discover:
+            cached = load_lan_endpoint(self.endpoint_file)
+            if cached and cached.get("host"):
+                return str(cached["host"]), int(cached.get("port") or self.lan_port)
+        tok = load_lan_token(self.token_file)
+        devices = discover_lan_devices(
+            target=self.target,
+            timeout=3.0,
+            token=tok,
+            relay_host=self.relay_host,
+            relay_ssh_config=self.relay_ssh_config,
+        )
+        if not devices:
+            raise PicoCuError(
+                "LAN discovery found no verified PicoCU devices on UDP {}. "
+                "Verify headset Wi-Fi is connected, LAN is enabled (`pico-cu lan-bootstrap`), and token matches.".format(
+                    DISCOVERY_UDP_PORT
+                )
+            )
+        chosen = devices[0]
+        save_lan_endpoint(self.endpoint_file, chosen)
+        return str(chosen["host"]), int(chosen.get("port") or self.lan_port)
+
+    def _require_lan_token(self) -> str:
+        token = load_lan_token(self.token_file)
+        if not token:
+            raise PicoCuError(
+                "Bearer token not configured. Set PICOCU_TOKEN or run `pico-cu lan-bootstrap` "
+                "(expected token file: {}).".format(self.token_file)
+            )
+        return token
+
+    def fetch_token_via_adb(self) -> str:
+        """
+        Retrieves the Bearer token directly from PicoCU's private app storage via
+        protected `adb shell run-as dev.lethewind.picocu` (inaccessible to third-party apps).
+        """
+        raw = self.adb_shell(
+            "run-as {} cat files/picocu.token 2>/dev/null".format(PKG_NAME),
+            timeout=15,
+        ).strip().lower()
+        if TOKEN_HEX_RE.match(raw):
+            return raw
+
+        xml_raw = self.adb_shell(
+            "run-as {} cat shared_prefs/picocu_lan_auth.xml 2>/dev/null".format(PKG_NAME),
+            timeout=15,
+        )
+        extracted = _extract_token_from_prefs_xml(xml_raw)
+        if extracted:
+            return extracted
+
+        raise PicoCuError(
+            "Unable to read Bearer token via `adb shell run-as {}`. "
+            "Ensure PicoCU AccessibilityService has started at least once, or copy the token from PicoCU MainActivity into {}.".format(
+                PKG_NAME, self.token_file
+            )
+        )
+
+    def _resolve_adb_token(self, require_auth: bool = True) -> str | None:
+        if not require_auth:
+            return None
+        tok = load_lan_token(self.token_file)
+        if tok:
+            return tok
+        tok = self.fetch_token_via_adb()
+        _write_secret_file(self.token_file, tok + "\n")
+        return tok
+
+    def _local_adb_prefix(self) -> list[str]:
+        serial = self.serial
+        if not serial and self.target != "local":
+            serial = resolve_local_adb_serial(self.target, explicit_serial=None, adb_bin=self.adb_bin)
+        cmd = [self.adb_bin]
+        if serial:
+            cmd += ["-s", serial]
+        return cmd
+
+    def adb_shell(self, shell_cmd: str, timeout: int = 25) -> str:
+        if self.target == "pico-lan":
+            raise AdbUnavailableError("adb_shell is not available on --target pico-lan")
+        if not self.uses_relay:
+            prefix = self._local_adb_prefix()
+            state_cmd = prefix + ["get-state"]
+            try:
+                s_rc, s_out, _ = _run_subprocess_safe(state_cmd, timeout=min(10, timeout), label="adb get-state")
+            except SubprocessTimeoutError:
+                raise AdbUnavailableError("Local ADB get-state timed out") from None
+            if s_rc != 0 or s_out.decode("utf-8", errors="replace").strip() != "device":
+                raise AdbUnavailableError("Local ADB device unavailable (rc={})".format(s_rc))
+
+            cmd = prefix + ["shell", shell_cmd]
+            try:
+                _, stdout_b, stderr_b = _run_subprocess_safe(cmd, timeout=timeout, label="adb shell")
+            except SubprocessTimeoutError:
+                raise AdbUnavailableError("Local ADB shell timed out after {}s".format(timeout)) from None
+            return stdout_b.decode("utf-8", errors="replace") + stderr_b.decode("utf-8", errors="replace")
+
+        cmd_b64 = base64.b64encode(shell_cmd.encode("utf-8")).decode("ascii")
+        safe_adb = self.relay_adb.replace("'", "''")
+        ps = f"""
+$adb = '{safe_adb}'
+{_ps_resolve_serial_snippet(self.target, self.serial)}
+$shellCmd = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{cmd_b64}'))
+$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+$out = & $adb -s $serial shell $shellCmd 2>&1 | Out-String
+$ErrorActionPreference = $__prevEap
+$outB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($out))
+Write-Output '===PICOCU_START==='
+Write-Output '===ADB_STATUS===OK===ADB_STATUS_END==='
+Write-Output "===OUT_B64===$outB64===OUT_END==="
+"""
+        try:
+            _, raw, _ = _run_relay_ps(
+                ps,
+                relay_host=self.relay_host,
+                ssh_config=self.relay_ssh_config,
+                timeout=timeout,
+            )
+        except SubprocessTimeoutError:
+            raise AdbUnavailableError("ADB shell via relay timed out after {}s".format(timeout)) from None
+        b64 = _extract_marker(raw, "===OUT_B64===", "===OUT_END===")
+        return base64.b64decode(b64).decode("utf-8", errors="replace") if b64 else raw
+
+    def _format_path(self, path: str, query: dict[str, Any] | None = None) -> str:
+        qs = ""
+        if query:
+            filtered = {k: str(v) for k, v in query.items() if v is not None}
+            if filtered:
+                qs = "?" + urllib.parse.urlencode(filtered)
+        return path + qs
+
+    def _http_adb(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: int = 30,
+        require_auth: bool = True,
+    ) -> tuple[int, dict[str, str], bytes]:
+        is_ping = method.upper() == "GET" and path == "/v1/ping"
+        token = None if (is_ping or not require_auth) else self._resolve_adb_token(require_auth=True)
+        full_path = self._format_path(path, query)
+        body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8") if json_body is not None else None
+        is_idempotent = method.upper() == "GET"
+
+        if not self.uses_relay:
+            fwd_cmd = self._local_adb_prefix() + ["forward", "tcp:{}".format(self.host_port), "tcp:{}".format(DEVICE_PORT)]
+            try:
+                fwd_rc, fwd_out, fwd_err = _run_subprocess_safe(fwd_cmd, timeout=10, label="adb forward")
+            except SubprocessTimeoutError:
+                raise AdbUnavailableError("Local adb forward timed out") from None
+            if fwd_rc != 0:
+                msg = (fwd_err or fwd_out).decode("utf-8", errors="replace").strip() or "adb forward failed"
+                raise AdbUnavailableError(msg)
+
+            url = "http://127.0.0.1:{}{}".format(self.host_port, full_path)
+            req = urllib.request.Request(url, data=body_bytes, method=method)
+            for k, v in build_auth_headers(token).items():
+                req.add_header(k, v)
+            if body_bytes is not None:
+                req.add_header("Content-Type", "application/json; charset=utf-8")
+            try:
+                with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    self.last_used_transport = "adb"
+                    return resp.status, hdrs, resp.read()
+            except urllib.error.HTTPError as e:
+                hdrs = {k.lower(): v for k, v in e.headers.items()}
+                self.last_used_transport = "adb"
+                return e.code, hdrs, e.read()
+            except Exception as e:
+                if is_idempotent or isinstance(e, (ConnectionRefusedError, urllib.error.URLError)):
+                    raise AdbUnavailableError("HTTP call failed ({}): {}".format(url, e)) from None
+                raise PicoCuError("ADB HTTP request failed after dispatch: {}".format(e)) from None
+
+        url = "http://127.0.0.1:{}{}".format(self.host_port, full_path)
+        url_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+        body_b64 = base64.b64encode(body_bytes).decode("ascii") if body_bytes is not None else ""
+        auth_line = 'header = "Authorization: Bearer {}"\n'.format(token) if token else ""
+        auth_cfg_b64 = base64.b64encode(auth_line.encode("utf-8")).decode("ascii") if auth_line else ""
+        safe_adb = self.relay_adb.replace("'", "''")
+        safe_curl = self.relay_curl.replace("'", "''")
+        ps = f"""
+$ErrorActionPreference = 'Stop'
+$adb = '{safe_adb}'
+$curlBin = '{safe_curl}'
+{_ps_resolve_serial_snippet(self.target, self.serial)}
+$__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+& $adb -s $serial forward tcp:{self.host_port} tcp:{DEVICE_PORT} 2>&1 | Out-Null
+$__fwdRc = $LASTEXITCODE
+$ErrorActionPreference = $__prevEap
+if ($__fwdRc -ne 0) {{
+    Write-Output '===PICOCU_START==='
+    Write-Output '===ADB_STATUS===FORWARD_FAILED===ADB_STATUS_END==='
+    exit {EXIT_ADB_FORWARD_FAILED}
+}}
+$guid = [Guid]::NewGuid().ToString('N')
+$hdrFile = Join-Path $env:TEMP ("picocu_hdr_" + $guid + ".txt")
+$bodyFile = Join-Path $env:TEMP ("picocu_body_" + $guid + ".bin")
+$reqFile = Join-Path $env:TEMP ("picocu_req_" + $guid + ".bin")
+$cfgFile = Join-Path $env:TEMP ("picocu_cfg_" + $guid + ".txt")
+try {{
+    $url = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{url_b64}'))
+    $curlArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '{timeout}', '-X', '{method}', '-D', $hdrFile, '-o', $bodyFile, '-w', '%{{http_code}}')
+    if ('{auth_cfg_b64}' -ne '') {{
+        [IO.File]::WriteAllBytes($cfgFile, [Convert]::FromBase64String('{auth_cfg_b64}'))
+        $curlArgs += @('-K', $cfgFile)
+    }}
+    if ('{body_b64}' -ne '') {{
+        [IO.File]::WriteAllBytes($reqFile, [Convert]::FromBase64String('{body_b64}'))
+        $curlArgs += @('-H', 'Content-Type: application/json; charset=utf-8', '--data-binary', ('@' + $reqFile))
+    }}
+    $curlArgs += $url
+    $__prevEap2 = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $code = & $curlBin @curlArgs 2>&1
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $__prevEap2
+    Write-Output '===PICOCU_START==='
+    Write-Output '===ADB_STATUS===OK===ADB_STATUS_END==='
+    Write-Output "===CURL_RC===$rc===CURL_RC_END==="
+    Write-Output "===HTTP_CODE===$code===HTTP_CODE_END==="
+    if (Test-Path $hdrFile) {{
+        $hb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($hdrFile))
+        Write-Output "===HDR_B64===$hb===HDR_END==="
+    }}
+    if (Test-Path $bodyFile) {{
+        $bb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($bodyFile))
+        Write-Output "===BODY_B64===$bb===BODY_END==="
+    }}
+}} finally {{
+    Remove-Item -Force -ErrorAction SilentlyContinue $hdrFile, $bodyFile, $reqFile, $cfgFile
+}}
+"""
+        try:
+            _, raw, _ = _run_relay_ps(
+                ps,
+                relay_host=self.relay_host,
+                ssh_config=self.relay_ssh_config,
+                timeout=timeout + 15,
+                secrets_to_redact=[token],
+            )
+        except SubprocessTimeoutError:
+            if is_idempotent:
+                raise AdbUnavailableError("ADB HTTP request timed out after {}s".format(timeout)) from None
+            raise PicoCuError("Non-idempotent ADB {} request timed out; not retrying".format(method)) from None
+
+        curl_rc = _extract_marker(raw, "===CURL_RC===", "===CURL_RC_END===")
+        http_code_str = _extract_marker(raw, "===HTTP_CODE===", "===HTTP_CODE_END===")
+        if curl_rc != "0":
+            # curl rc 7 = failed to connect; safe to fall back even for POST because request was never sent
+            if is_idempotent or curl_rc in ("6", "7"):
+                raise AdbUnavailableError(
+                    "Bridge unreachable via ADB on {} (curl rc={}). "
+                    "Is PicoCU AccessibilityService enabled? Run `pico-cu doctor`.".format(
+                        self.target, curl_rc
+                    )
+                )
+            raise PicoCuError(
+                "Non-idempotent ADB {} failed mid-transfer on {} (curl rc={}); not retrying.".format(
+                    method, self.target, curl_rc
+                )
+            )
+        hdr_b64 = _extract_marker(raw, "===HDR_B64===", "===HDR_END===")
+        body_b64_out = _extract_marker(raw, "===BODY_B64===", "===BODY_END===")
+        headers = _parse_headers(base64.b64decode(hdr_b64)) if hdr_b64 else {}
+        body = base64.b64decode(body_b64_out) if body_b64_out else b""
+        try:
+            status = int(http_code_str.strip().splitlines()[-1])
+        except ValueError:
+            status = 0
+        self.last_used_transport = "adb"
+        return status, headers, body
+
+    def _http_lan_once(
+        self,
+        host: str,
+        port: int,
+        method: str,
+        full_path: str,
+        body_bytes: bytes | None,
+        token: str | None,
+        timeout: int,
+    ) -> tuple[int, dict[str, str], bytes]:
+        # Hard guardrail: never attach Authorization header to /v1/ping
+        if method.upper() == "GET" and full_path.split("?", 1)[0] == "/v1/ping":
+            token = None
+
+        url = "http://{}:{}{}".format(host, port, full_path)
+        auth_headers = build_auth_headers(token)
+
+        if not self.uses_relay:
+            req = urllib.request.Request(url, data=body_bytes, method=method)
+            for k, v in auth_headers.items():
+                req.add_header(k, v)
+            if body_bytes is not None:
+                req.add_header("Content-Type", "application/json; charset=utf-8")
+            try:
+                with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+                    hdrs = {k.lower(): v for k, v in resp.headers.items()}
+                    self.last_used_transport = "lan"
+                    return resp.status, hdrs, resp.read()
+            except urllib.error.HTTPError as e:
+                hdrs = {k.lower(): v for k, v in e.headers.items()}
+                self.last_used_transport = "lan"
+                return e.code, hdrs, e.read()
+            except Exception as e:
+                raise PicoCuError("LAN HTTP call failed ({}): {}".format(_mask_ip(host), e)) from None
+
+        url_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+        body_b64 = base64.b64encode(body_bytes).decode("ascii") if body_bytes is not None else ""
+        auth_line = 'header = "Authorization: Bearer {}"\n'.format(token) if token else ""
+        auth_cfg_b64 = base64.b64encode(auth_line.encode("utf-8")).decode("ascii") if auth_line else ""
+        safe_curl = self.relay_curl.replace("'", "''")
+        ps = f"""
+$ErrorActionPreference = 'Stop'
+$curlBin = '{safe_curl}'
+$guid = [Guid]::NewGuid().ToString('N')
+$hdrFile = Join-Path $env:TEMP ("picocu_hdr_" + $guid + ".txt")
+$bodyFile = Join-Path $env:TEMP ("picocu_body_" + $guid + ".bin")
+$reqFile = Join-Path $env:TEMP ("picocu_req_" + $guid + ".bin")
+$cfgFile = Join-Path $env:TEMP ("picocu_cfg_" + $guid + ".txt")
+try {{
+    $url = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{url_b64}'))
+    $curlArgs = @('-sS', '--noproxy', '*', '--connect-timeout', '5', '--max-time', '{timeout}', '-X', '{method}', '-D', $hdrFile, '-o', $bodyFile, '-w', '%{{http_code}}')
+    if ('{auth_cfg_b64}' -ne '') {{
+        [IO.File]::WriteAllBytes($cfgFile, [Convert]::FromBase64String('{auth_cfg_b64}'))
+        $curlArgs += @('-K', $cfgFile)
+    }}
+    if ('{body_b64}' -ne '') {{
+        [IO.File]::WriteAllBytes($reqFile, [Convert]::FromBase64String('{body_b64}'))
+        $curlArgs += @('-H', 'Content-Type: application/json; charset=utf-8', '--data-binary', ('@' + $reqFile))
+    }}
+    $curlArgs += $url
+    $__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $code = & $curlBin @curlArgs 2>&1
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $__prevEap
+    Write-Output '===PICOCU_START==='
+    Write-Output "===CURL_RC===$rc===CURL_RC_END==="
+    Write-Output "===HTTP_CODE===$code===HTTP_CODE_END==="
+    if (Test-Path $hdrFile) {{
+        $hb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($hdrFile))
+        Write-Output "===HDR_B64===$hb===HDR_END==="
+    }}
+    if (Test-Path $bodyFile) {{
+        $bb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($bodyFile))
+        Write-Output "===BODY_B64===$bb===BODY_END==="
+    }}
+}} finally {{
+    Remove-Item -Force -ErrorAction SilentlyContinue $hdrFile, $bodyFile, $reqFile, $cfgFile
+}}
+"""
+        _, raw, _ = _run_relay_ps(
+            ps,
+            relay_host=self.relay_host,
+            ssh_config=self.relay_ssh_config,
+            timeout=timeout + 15,
+            secrets_to_redact=[token],
+        )
+        curl_rc = _extract_marker(raw, "===CURL_RC===", "===CURL_RC_END===")
+        http_code_str = _extract_marker(raw, "===HTTP_CODE===", "===HTTP_CODE_END===")
+        if curl_rc != "0":
+            raise PicoCuError(
+                "LAN bridge unreachable at {}:{} (curl rc={}).".format(_mask_ip(host), port, curl_rc)
+            )
+        hdr_b64 = _extract_marker(raw, "===HDR_B64===", "===HDR_END===")
+        body_b64_out = _extract_marker(raw, "===BODY_B64===", "===BODY_END===")
+        headers = _parse_headers(base64.b64decode(hdr_b64)) if hdr_b64 else {}
+        body = base64.b64decode(body_b64_out) if body_b64_out else b""
+        try:
+            status = int(http_code_str.strip().splitlines()[-1])
+        except ValueError:
+            status = 0
+        self.last_used_transport = "lan"
+        return status, headers, body
+
+    def _http_lan(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: int = 30,
+        require_auth: bool = True,
+    ) -> tuple[int, dict[str, str], bytes]:
+        is_ping = method.upper() == "GET" and path == "/v1/ping"
+        # NEVER attach Authorization header when probing /v1/ping or when require_auth is False
+        token = None if (is_ping or not require_auth) else self._require_lan_token()
+        full_path = self._format_path(path, query)
+        body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8") if json_body is not None else None
+
+        used_cache = not bool(self.lan_host) and (load_lan_endpoint(self.endpoint_file) is not None)
+        host, port = self.resolve_lan_endpoint(force_discover=False)
+        try:
+            return self._http_lan_once(host, port, method, full_path, body_bytes, token, timeout)
+        except PicoCuError:
+            # Only idempotent GET requests may trigger rediscovery & retry on connection error.
+            # POST actions (click/type/gesture/install) MUST NEVER be blindly replayed!
+            if method.upper() == "GET" and used_cache and not self.lan_host:
+                host2, port2 = self.resolve_lan_endpoint(force_discover=True)
+                return self._http_lan_once(host2, port2, method, full_path, body_bytes, token, timeout)
+            raise
+
+    def http(
+        self,
+        method: str,
+        path: str,
+        query: dict[str, Any] | None = None,
+        json_body: dict[str, Any] | None = None,
+        timeout: int = 30,
+        require_auth: bool = True,
+    ) -> tuple[int, dict[str, str], bytes]:
+        mode = self.effective_mode()
+        if mode == "adb":
+            return self._http_adb(
+                method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
+            )
+        if mode == "lan":
+            return self._http_lan(
+                method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
+            )
+        # auto: try ADB first, seamlessly fall back to LAN when ADB device is absent/unreachable
+        try:
+            return self._http_adb(
+                method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
+            )
+        except AdbUnavailableError:
+            return self._http_lan(
+                method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
+            )
+
+    def _upload_file_local(
+        self,
+        host: str,
+        port: int,
+        full_path: str,
+        file_path: Path,
+        sha256: str,
+        size_bytes: int,
+        token: str | None,
+        timeout: int,
+    ) -> tuple[int, dict[str, str], bytes]:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        try:
+            headers = {
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(size_bytes),
+                "X-Sha256": sha256,
+            }
+            headers.update(build_auth_headers(token))
+            conn.putrequest("POST", full_path)
+            for k, v in headers.items():
+                conn.putheader(k, v)
+            conn.endheaders()
+            with open(str(file_path), "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    conn.send(chunk)
+            resp = conn.getresponse()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            resp_body = resp.read()
+            return resp.status, resp_headers, resp_body
+        except Exception as e:
+            raise PicoCuError("Local streaming upload failed: {}".format(e)) from None
+        finally:
+            conn.close()
+
+    def _resolve_verified_lan_endpoint_for_upload(self) -> tuple[str, int]:
+        """
+        Pre-upload liveness check via unauthenticated GET /v1/ping (no Authorization header).
+        If the cached LAN endpoint is unreachable, rediscover once before starting upload.
+        """
+        used_cache = not bool(self.lan_host) and (load_lan_endpoint(self.endpoint_file) is not None)
+        host, port = self.resolve_lan_endpoint(force_discover=False)
+        try:
+            p_status, _, _ = self._http_lan_once(host, port, "GET", "/v1/ping", None, None, timeout=8)
+            if p_status == 200:
+                return host, port
+        except PicoCuError:
+            pass
+
+        if used_cache and not self.lan_host:
+            return self.resolve_lan_endpoint(force_discover=True)
+        return host, port
+
+    def http_upload_file(
+        self,
+        path: str,
+        file_path: str | Path,
+        query: dict[str, Any] | None = None,
+        timeout: int = 90,
+    ) -> tuple[int, dict[str, str], bytes, str, str, int]:
+        apk = Path(file_path)
+        if not apk.is_file():
+            raise PicoCuError("APK file not found: {}".format(apk))
+        sha256, size_bytes = compute_file_sha256(apk)
+        effective_timeout = compute_upload_timeout(size_bytes, requested_timeout=timeout)
+        full_path = self._format_path(path, query)
+
+        mode = self.effective_mode()
+        if not self.uses_relay:
+            chosen_local = mode
+            if mode == "auto":
+                try:
+                    self._http_adb("GET", "/v1/ping", timeout=8, require_auth=False)
+                    chosen_local = "adb"
+                except AdbUnavailableError:
+                    chosen_local = "lan"
+
+            if chosen_local == "lan":
+                token = self._require_lan_token()
+                host, port = self._resolve_verified_lan_endpoint_for_upload()
+                st, hdrs, body = self._upload_file_local(
+                    host, port, full_path, apk, sha256, size_bytes, token, effective_timeout
+                )
+                self.last_used_transport = "lan"
+                return st, hdrs, body, "lan", sha256, size_bytes
+
+            token = self._resolve_adb_token(require_auth=True)
+            fwd_cmd = self._local_adb_prefix() + ["forward", "tcp:{}".format(self.host_port), "tcp:{}".format(DEVICE_PORT)]
+            try:
+                fwd_rc, fwd_out, fwd_err = _run_subprocess_safe(fwd_cmd, timeout=10, label="adb forward")
+            except SubprocessTimeoutError:
+                raise AdbUnavailableError("Local adb forward timed out") from None
+            if fwd_rc != 0:
+                msg = (fwd_err or fwd_out).decode("utf-8", errors="replace").strip() or "adb forward failed"
+                raise AdbUnavailableError(msg)
+            st, hdrs, body = self._upload_file_local(
+                "127.0.0.1", self.host_port, full_path, apk, sha256, size_bytes, token, effective_timeout
+            )
+            self.last_used_transport = "adb"
+            return st, hdrs, body, "adb", sha256, size_bytes
+
+        # Determine active transport for optional SSH relay targets before uploading file
+        chosen_transport = mode
+        if mode == "auto":
+            try:
+                self._http_adb("GET", "/v1/ping", timeout=8, require_auth=False)
+                chosen_transport = "adb"
+            except AdbUnavailableError:
+                chosen_transport = "lan"
+
+        if chosen_transport == "lan":
+            token = self._require_lan_token()
+            host, port = self._resolve_verified_lan_endpoint_for_upload()
+            url = "http://{}:{}{}".format(host, port, full_path)
+        else:
+            token = self._resolve_adb_token(require_auth=True)
+            url = "http://127.0.0.1:{}{}".format(self.host_port, full_path)
+
+        remote_rel_name = "picocu_upload_{}.apk".format(uuid.uuid4().hex)
+        safe_adb = self.relay_adb.replace("'", "''")
+        safe_curl = self.relay_curl.replace("'", "''")
+        try:
+            _scp_to_relay(
+                apk,
+                remote_rel_name,
+                relay_host=self.relay_host,
+                ssh_config=self.relay_ssh_config,
+                timeout=effective_timeout,
+            )
+
+            url_b64 = base64.b64encode(url.encode("utf-8")).decode("ascii")
+            auth_line = 'header = "Authorization: Bearer {}"\n'.format(token) if token else ""
+            auth_cfg_b64 = base64.b64encode(auth_line.encode("utf-8")).decode("ascii") if auth_line else ""
+            adb_setup = ""
+            if chosen_transport == "adb":
+                adb_setup = (
+                    "$adb = '{}'\n{}\n"
+                    "$__prevEapFwd = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+                    "& $adb -s $serial forward tcp:{} tcp:{} 2>&1 | Out-Null\n"
+                    "$__fwdRc = $LASTEXITCODE\n"
+                    "$ErrorActionPreference = $__prevEapFwd\n"
+                    "if ($__fwdRc -ne 0) {{\n"
+                    "    Write-Output '===PICOCU_START==='\n"
+                    "    Write-Output '===ADB_STATUS===FORWARD_FAILED===ADB_STATUS_END==='\n"
+                    "    exit {}\n"
+                    "}}\n".format(
+                        safe_adb,
+                        _ps_resolve_serial_snippet(self.target, self.serial),
+                        self.host_port,
+                        DEVICE_PORT,
+                        EXIT_ADB_FORWARD_FAILED,
+                    )
+                )
+
+            ps = f"""
+$ErrorActionPreference = 'Stop'
+$curlBin = '{safe_curl}'
+$guid = [Guid]::NewGuid().ToString('N')
+$apkFile = Join-Path $HOME '{remote_rel_name}'
+$hdrFile = Join-Path $env:TEMP ("picocu_hdr_" + $guid + ".txt")
+$bodyFile = Join-Path $env:TEMP ("picocu_body_" + $guid + ".bin")
+$cfgFile = Join-Path $env:TEMP ("picocu_cfg_" + $guid + ".txt")
+try {{
+    {adb_setup}
+    if (-not (Test-Path $apkFile)) {{
+        throw "Uploaded APK not found on relay host"
+    }}
+    $url = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{url_b64}'))
+    $curlArgs = @(
+        '-sS', '--noproxy', '*', '--connect-timeout', '10', '--max-time', '{effective_timeout}',
+        '-X', 'POST', '-T', $apkFile,
+        '-H', 'Content-Type: application/octet-stream',
+        '-H', 'X-Sha256: {sha256}',
+        '-D', $hdrFile, '-o', $bodyFile, '-w', '%{{http_code}}'
+    )
+    if ('{auth_cfg_b64}' -ne '') {{
+        [IO.File]::WriteAllBytes($cfgFile, [Convert]::FromBase64String('{auth_cfg_b64}'))
+        $curlArgs += @('-K', $cfgFile)
+    }}
+    $curlArgs += $url
+    $__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    $code = & $curlBin @curlArgs 2>&1
+    $rc = $LASTEXITCODE
+    $ErrorActionPreference = $__prevEap
+    Write-Output '===PICOCU_START==='
+    Write-Output "===CURL_RC===$rc===CURL_RC_END==="
+    Write-Output "===HTTP_CODE===$code===HTTP_CODE_END==="
+    if (Test-Path $hdrFile) {{
+        $hb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($hdrFile))
+        Write-Output "===HDR_B64===$hb===HDR_END==="
+    }}
+    if (Test-Path $bodyFile) {{
+        $bb = [Convert]::ToBase64String([IO.File]::ReadAllBytes($bodyFile))
+        Write-Output "===BODY_B64===$bb===BODY_END==="
+    }}
+}} finally {{
+    Remove-Item -Force -ErrorAction SilentlyContinue $apkFile, $hdrFile, $bodyFile, $cfgFile
+}}
+"""
+            _, raw, _ = _run_relay_ps(
+                ps,
+                relay_host=self.relay_host,
+                ssh_config=self.relay_ssh_config,
+                timeout=effective_timeout + 25,
+                secrets_to_redact=[token],
+            )
+        except Exception:
+            _cleanup_relay_temp_file(
+                remote_rel_name,
+                relay_host=self.relay_host,
+                ssh_config=self.relay_ssh_config,
+            )
+            raise
+
+        curl_rc = _extract_marker(raw, "===CURL_RC===", "===CURL_RC_END===")
+        http_code_str = _extract_marker(raw, "===HTTP_CODE===", "===HTTP_CODE_END===")
+        if curl_rc != "0":
+            raise PicoCuError(
+                "APK upload failed via {} (curl rc={}).".format(chosen_transport, curl_rc)
+            )
+        hdr_b64 = _extract_marker(raw, "===HDR_B64===", "===HDR_END===")
+        body_b64_out = _extract_marker(raw, "===BODY_B64===", "===BODY_END===")
+        headers = _parse_headers(base64.b64decode(hdr_b64)) if hdr_b64 else {}
+        body = base64.b64decode(body_b64_out) if body_b64_out else b""
+        try:
+            status = int(http_code_str.strip().splitlines()[-1])
+        except ValueError:
+            status = 0
+        self.last_used_transport = chosen_transport
+        return status, headers, body, chosen_transport, sha256, size_bytes
+
+
+def _print_json_or_raw(body: bytes) -> None:
+    try:
+        obj = json.loads(body.decode("utf-8"))
+        print(json.dumps(obj, ensure_ascii=False, indent=2))
+    except Exception:
+        print(body.decode("utf-8", errors="replace"))
+
+
+def _build_query_from_args(args: argparse.Namespace) -> dict[str, Any] | None:
+    q: dict[str, Any] = {}
+    if getattr(args, "ref", None):
+        q["ref"] = args.ref
+    if getattr(args, "snapshot_id", None) is not None:
+        q["snapshotId"] = args.snapshot_id
+    if getattr(args, "window", None) is not None:
+        q["windowId"] = args.window
+    if getattr(args, "pkg", None):
+        q["pkg"] = args.pkg
+    if getattr(args, "text", None):
+        q["text"] = args.text
+    if getattr(args, "contains", None):
+        q["textContains"] = args.contains
+    if getattr(args, "desc", None):
+        q["desc"] = args.desc
+    if getattr(args, "desc_contains", None):
+        q["descContains"] = args.desc_contains
+    if getattr(args, "id", None):
+        q["viewId"] = args.id
+    if getattr(args, "cls", None):
+        q["className"] = args.cls
+    if getattr(args, "index", 0):
+        q["index"] = args.index
+    return q or None
+
+
+def cmd_status(t: Transport, _args: argparse.Namespace) -> int:
+    status, _, body = t.http("GET", "/v1/health")
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_windows(t: Transport, _args: argparse.Namespace) -> int:
+    status, _, body = t.http("GET", "/v1/windows")
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_tree(t: Transport, args: argparse.Namespace) -> int:
+    fmt = "json" if args.json else "compact"
+    query: dict[str, Any] = {
+        "windowId": args.window,
+        "pkg": args.pkg,
+        "all": "true" if args.all else None,
+        "maxDepth": args.max_depth,
+        "maxNodes": args.max_nodes,
+        "visibleOnly": "false" if args.include_invisible else "true",
+        "interactiveOnly": "true" if args.interactive else None,
+        "format": fmt,
+    }
+    if getattr(args, "since", None) is not None:
+        query["sinceSnapshot"] = args.since
+    status, _, body = t.http("GET", "/v1/tree", query=query)
+    if status == 200:
+        sid = extract_snapshot_id_from_tree(body, is_json=(fmt == "json"))
+        if sid is not None:
+            try:
+                save_last_snapshot_id(t.snapshot_file, sid)
+            except Exception:
+                pass
+    if fmt == "json":
+        _print_json_or_raw(body)
+    else:
+        print(body.decode("utf-8", errors="replace"), end="")
+    return 0 if status == 200 else 1
+
+
+def _pico_xr_shot(t: Transport, args: argparse.Namespace) -> int:
+    """Capture PICO OS native XR compositor FOV via Control Center ScreenCapture."""
+    if t.target != "pico":
+        raise PicoCuError("--mode pico-xr is only supported for --target pico")
+
+    max_w = args.max_width if args.max_width is not None else 1280
+    if not t.uses_relay:
+        before = (t.adb_shell("ls -t /sdcard/DCIM/Screenshots 2>/dev/null", timeout=10).splitlines()[:1] or [""])[0].strip()
+
+        def _cu_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:
+            st, _, bd = t._http_adb("POST", path, json_body=payload, timeout=15, require_auth=True)
+            try:
+                return json.loads(bd.decode("utf-8")) if st == 200 else {"ok": False}
+            except Exception:
+                return {"ok": False}
+
+        r0 = _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "desc": "截屏"}, "fallbackTap": False})
+        if not r0.get("ok"):
+            r1 = _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "viewId": "ScreenCapture"}, "fallbackTap": False})
+            if not r1.get("ok"):
+                _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "descContains": "电量"}, "fallbackTap": False})
+                r3 = _cu_post("/v1/wait", {"query": {"pkg": "com.picoxr.systemui", "viewId": "ScreenCapture"}, "timeoutMs": 2000, "pollMs": 150})
+                if not r3.get("matched"):
+                    _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "descContains": "电量"}, "fallbackTap": False})
+                    _cu_post("/v1/wait", {"query": {"pkg": "com.picoxr.systemui", "viewId": "ScreenCapture"}, "timeoutMs": 3000, "pollMs": 150})
+                time.sleep(0.6)
+                _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "viewId": "ScreenCapture"}, "fallbackTap": False})
+
+        latest_name = ""
+        for i in range(25):
+            time.sleep(0.3)
+            cand = (t.adb_shell("ls -t /sdcard/DCIM/Screenshots 2>/dev/null", timeout=10).splitlines()[:1] or [""])[0].strip()
+            if cand and cand != before:
+                time.sleep(0.25)
+                latest_name = cand
+                break
+            if i == 8:
+                _cu_post("/v1/action", {"type": "click_node", "query": {"pkg": "com.picoxr.systemui", "viewId": "ScreenCapture"}, "fallbackTap": False})
+
+        if not latest_name:
+            raise PicoCuError("Timed out waiting for new file in /sdcard/DCIM/Screenshots")
+
+        latest_path = "/sdcard/DCIM/Screenshots/{}".format(latest_name)
+        out_path = Path(args.output)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        pull_cmd = t._local_adb_prefix() + ["pull", latest_path, str(out_path)]
+        rc, _, err_b = _run_subprocess_safe(pull_cmd, timeout=25, label="adb pull")
+        if rc != 0:
+            raise PicoCuError("adb pull failed: {}".format(err_b.decode("utf-8", errors="replace").strip()))
+        orig_bytes = out_path.stat().st_size
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if max_w > 0 and ffmpeg_bin:
+            scaled = out_path.with_name(out_path.stem + ".scaled" + out_path.suffix)
+            s_rc, _, _ = _run_subprocess_safe(
+                [ffmpeg_bin, "-v", "error", "-y", "-i", str(out_path), "-vf", "scale={}:-1".format(max_w), "-q:v", "3", str(scaled)],
+                timeout=20,
+                label="ffmpeg scale",
+            )
+            if s_rc == 0 and scaled.is_file():
+                scaled.replace(out_path)
+            else:
+                scaled.unlink(missing_ok=True)
+        if args.cleanup:
+            t.adb_shell("rm -f '{}'".format(latest_path.replace("'", "'\"'\"'")), timeout=10)
+        meta = {
+            "ok": True,
+            "mode": "pico-xr",
+            "output": str(out_path.resolve()),
+            "deviceFile": latest_path,
+            "origBytes": orig_bytes,
+            "bytes": out_path.stat().st_size,
+            "maxWidth": max_w,
+            "cleanedUp": bool(args.cleanup),
+        }
+        print(json.dumps(meta, ensure_ascii=False, indent=2))
+        return 0
+
+    token = t._resolve_adb_token(require_auth=True)
+    auth_line = 'header = "Authorization: Bearer {}"\n'.format(token) if token else ""
+    auth_cfg_b64 = base64.b64encode(auth_line.encode("utf-8")).decode("ascii") if auth_line else ""
+    cleanup_flag = "1" if args.cleanup else "0"
+    safe_adb = t.relay_adb.replace("'", "''")
+    safe_curl = t.relay_curl.replace("'", "''")
+    ps = f"""
+$ErrorActionPreference = 'Continue'
+$adb = '{safe_adb}'
+$curlBin = '{safe_curl}'
+{_ps_resolve_serial_snippet(t.target, t.serial)}
+& $adb -s $serial forward tcp:{t.host_port} tcp:{DEVICE_PORT} | Out-Null
+if ($LASTEXITCODE -ne 0) {{
+    Write-Output '===PICOCU_START==='
+    Write-Output '===ADB_STATUS===FORWARD_FAILED===ADB_STATUS_END==='
+    exit {EXIT_ADB_FORWARD_FAILED}
+}}
+$baseUrl = "http://127.0.0.1:{t.host_port}"
+$guid = [Guid]::NewGuid().ToString('N')
+$reqFile = Join-Path $env:TEMP ("picocu_xr_req_" + $guid + ".json")
+$cfgFile = Join-Path $env:TEMP ("picocu_xr_cfg_" + $guid + ".txt")
+$rawFile = Join-Path $env:TEMP ("picocu_xr_raw_" + $guid + ".jpg")
+$outFile = Join-Path $env:TEMP ("picocu_xr_out_" + $guid + ".jpg")
+
+if ('{auth_cfg_b64}' -ne '') {{
+    [IO.File]::WriteAllBytes($cfgFile, [Convert]::FromBase64String('{auth_cfg_b64}'))
+}}
+
+function Invoke-CuPost([string]$path, [string]$jsonBody) {{
+    [IO.File]::WriteAllBytes($reqFile, [Text.Encoding]::UTF8.GetBytes($jsonBody))
+    $cArgs = @('-sS', '--noproxy', '*', '--max-time', '15', '-X', 'POST', '-H', 'Content-Type: application/json; charset=utf-8', '--data-binary', ('@' + $reqFile))
+    if (Test-Path $cfgFile) {{
+        $cArgs += @('-K', $cfgFile)
+    }}
+    $cArgs += ($baseUrl + $path)
+    $resp = & $curlBin @cArgs
+    return ($resp -join "")
+}}
+
+try {{
+    $before = ((& $adb -s $serial shell "ls -t /sdcard/DCIM/Screenshots 2>/dev/null" | Select-Object -First 1) + "").Trim()
+    $trace = @("before=$before")
+
+    # 1. Fastest path: if PICO's floating screenshot toolbar (desc="截屏") is already open, click it directly!
+    $r0 = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","desc":"截屏"}},"fallbackTap":false}}'
+    $trace += "step0=$r0"
+    if ($r0 -notmatch '"ok":true') {{
+        # 2. Check if Control Center ScreenCapture is already visible
+        $r1 = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","viewId":"ScreenCapture"}},"fallbackTap":false}}'
+        $trace += "step1=$r1"
+        if ($r1 -notmatch '"ok":true') {{
+            # 3. Open Control Center from SpatialSystemUI Dock capsule
+            $r2 = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","descContains":"电量"}},"fallbackTap":false}}'
+            $trace += "step2=$r2"
+            $r3 = Invoke-CuPost "/v1/wait" '{{"query":{{"pkg":"com.picoxr.systemui","viewId":"ScreenCapture"}},"timeoutMs":2000,"pollMs":150}}'
+            $trace += "step3=$r3"
+            if ($r3 -notmatch '"matched":true') {{
+                $r2b = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","descContains":"电量"}},"fallbackTap":false}}'
+                $trace += "step2b=$r2b"
+                $r3 = Invoke-CuPost "/v1/wait" '{{"query":{{"pkg":"com.picoxr.systemui","viewId":"ScreenCapture"}},"timeoutMs":3000,"pollMs":150}}'
+                $trace += "step3b=$r3"
+            }}
+            Start-Sleep -Milliseconds 600
+            $r4 = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","viewId":"ScreenCapture"}},"fallbackTap":false}}'
+            $trace += "step4=$r4"
+        }}
+    }}
+
+    $latestName = ''
+    for ($i = 0; $i -lt 25; $i++) {{
+        Start-Sleep -Milliseconds 300
+        $cand = ((& $adb -s $serial shell "ls -t /sdcard/DCIM/Screenshots 2>/dev/null" | Select-Object -First 1) + "").Trim()
+        if ($cand -and ($cand -ne $before)) {{
+            Start-Sleep -Milliseconds 250
+            $latestName = $cand
+            break
+        }}
+        if ($i -eq 8) {{
+            $retry = Invoke-CuPost "/v1/action" '{{"type":"click_node","query":{{"pkg":"com.picoxr.systemui","viewId":"ScreenCapture"}},"fallbackTap":false}}'
+            $trace += "retry=$retry"
+        }}
+    }}
+
+    $traceB64 = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($trace -join "`n")))
+    if (-not $latestName) {{
+        Write-Output '===PICOCU_START==='
+        Write-Output "===XR_TRACE===$traceB64===XR_TRACE_END==="
+        Write-Output '===XR_ERR===Timed out waiting for new file in /sdcard/DCIM/Screenshots===XR_ERR_END==='
+        exit 0
+    }}
+
+    $latestPath = "/sdcard/DCIM/Screenshots/$latestName"
+    & $adb -s $serial pull $latestPath $rawFile | Out-Null
+    $origBytes = (Get-Item $rawFile).Length
+    $sendFile = $rawFile
+    $ffmpeg = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+    if (({max_w} -gt 0) -and $ffmpeg) {{
+        & $ffmpeg -v error -y -i $rawFile -vf "scale={max_w}:-1" -q:v 3 $outFile 2>$null
+        if (Test-Path $outFile) {{ $sendFile = $outFile }}
+    }}
+    $b64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes($sendFile))
+    if ('{cleanup_flag}' -eq '1') {{
+        & $adb -s $serial shell ("rm -f '" + $latestPath + "'") | Out-Null
+    }}
+    Write-Output '===PICOCU_START==='
+    Write-Output "===XR_FILE===$latestPath===XR_FILE_END==="
+    Write-Output "===XR_ORIG===$origBytes===XR_ORIG_END==="
+    Write-Output "===XR_B64===$b64===XR_B64_END==="
+}} finally {{
+    Remove-Item -Force -ErrorAction SilentlyContinue $reqFile, $cfgFile, $rawFile, $outFile
+}}
+"""
+    try:
+        _, raw, _ = _run_relay_ps(
+            ps,
+            relay_host=t.relay_host,
+            ssh_config=t.relay_ssh_config,
+            timeout=45,
+            secrets_to_redact=[token],
+        )
+    except SubprocessTimeoutError:
+        raise AdbUnavailableError("pico-xr screenshot via ADB timed out") from None
+
+    err = _extract_marker(raw, "===XR_ERR===", "===XR_ERR_END===")
+    if err:
+        tr_b64 = _extract_marker(raw, "===XR_TRACE===", "===XR_TRACE_END===")
+        tr = base64.b64decode(tr_b64).decode("utf-8", errors="replace") if tr_b64 else ""
+        raise PicoCuError("{}\n{}".format(err, tr).strip())
+    b64 = _extract_marker(raw, "===XR_B64===", "===XR_B64_END===")
+    if not b64:
+        raise PicoCuError("Failed to retrieve XR screenshot bytes from relay host")
+    img_bytes = base64.b64decode(b64)
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(img_bytes)
+    meta = {
+        "ok": True,
+        "mode": "pico-xr",
+        "output": str(out_path.resolve()),
+        "deviceFile": _extract_marker(raw, "===XR_FILE===", "===XR_FILE_END==="),
+        "origBytes": int(_extract_marker(raw, "===XR_ORIG===", "===XR_ORIG_END===") or 0),
+        "bytes": len(img_bytes),
+        "maxWidth": max_w,
+        "cleanedUp": bool(args.cleanup),
+    }
+    print(json.dumps(meta, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_shot(t: Transport, args: argparse.Namespace) -> int:
+    mode = t.effective_mode()
+    want_diff = bool(getattr(args, "diff", False))
+    session_id = getattr(args, "session", None)
+    raw_zoom = getattr(args, "zoom", None)
+    norm_zoom = parse_zoom_region(raw_zoom) if raw_zoom else None
+
+    if args.mode == "pico-xr":
+        if want_diff or norm_zoom:
+            raise PicoCuError("--diff and --zoom require HTTP screenshot mode (auto/window/display), not pico-xr")
+        return _pico_xr_shot(t, args)
+    if args.mode == "auto" and t.target == "pico" and mode != "lan" and not want_diff and not norm_zoom:
+        try:
+            return _pico_xr_shot(t, args)
+        except AdbUnavailableError:
+            if mode == "adb":
+                raise
+            # Seamless fallback to LAN HTTP window/display screenshot when ADB is offline
+
+    query: dict[str, Any] = {
+        "mode": args.mode,
+        "windowId": args.window,
+        "pkg": args.pkg,
+        "displayId": args.display,
+        "format": args.format,
+        "quality": args.quality,
+        "maxWidth": args.max_width,
+    }
+    if want_diff:
+        query["diff"] = "true"
+        if not (session_id and session_id.strip()):
+            session_id = "pico-cu-cli"
+    if session_id:
+        query["session"] = session_id.strip()
+    if norm_zoom:
+        query["zoom"] = norm_zoom
+
+    status, headers, body = t.http(
+        "GET",
+        "/v1/screenshot",
+        query=query,
+        timeout=30,
+    )
+    ctype = headers.get("content-type", "").split(";")[0].strip().lower()
+    diff_mode_hdr = headers.get("x-picocu-diff-mode")
+    zoom_bounds_hdr = headers.get("x-picocu-zoom-bounds") or headers.get("x-picocu-zoom") or norm_zoom
+    dirty_bounds_hdr = headers.get("x-picocu-dirty-bounds")
+    full_size_hdr = headers.get("x-picocu-full-size")
+
+    if status == 304:
+        meta = {
+            "ok": True,
+            "unchanged": True,
+            "diffMode": "unchanged",
+            "transport": t.last_used_transport,
+            "session": headers.get("x-picocu-session") or session_id,
+            "zoom": zoom_bounds_hdr,
+            "zoomBounds": zoom_bounds_hdr,
+            "diffChanged": False,
+        }
+        print(json.dumps({k: v for k, v in meta.items() if v is not None}, ensure_ascii=False, indent=2))
+        return 0
+    if status != 200:
+        _print_json_or_raw(body)
+        return 1
+
+    # Handle v0.4.0 device HTTP 200 JSON unchanged response without corrupting output image file
+    if ctype == "application/json" or (diff_mode_hdr and diff_mode_hdr.strip().lower() == "unchanged"):
+        try:
+            parsed_json = json.loads(body.decode("utf-8"))
+        except Exception:
+            parsed_json = None
+        if isinstance(parsed_json, dict) and (
+            parsed_json.get("unchanged") is True or parsed_json.get("diffMode") == "unchanged"
+        ):
+            meta = {
+                "ok": True,
+                "unchanged": True,
+                "diffMode": parsed_json.get("diffMode") or "unchanged",
+                "width": parsed_json.get("width"),
+                "height": parsed_json.get("height"),
+                "format": parsed_json.get("format") or "none",
+                "transport": t.last_used_transport,
+                "session": headers.get("x-picocu-session") or session_id,
+                "zoom": zoom_bounds_hdr,
+                "zoomBounds": zoom_bounds_hdr,
+                "diffChanged": False,
+            }
+            print(json.dumps({k: v for k, v in meta.items() if v is not None}, ensure_ascii=False, indent=2))
+            return 0
+
+    out_path = Path(args.output)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(body)
+    norm_diff_mode = diff_mode_hdr.strip().lower() if diff_mode_hdr else None
+    diff_changed_val = (
+        False
+        if norm_diff_mode == "unchanged"
+        else (True if norm_diff_mode in ("full", "roi") else headers.get("x-picocu-diff-changed"))
+    )
+    meta = {
+        "ok": True,
+        "output": str(out_path.resolve()),
+        "bytes": len(body),
+        "transport": t.last_used_transport,
+        "mode": headers.get("x-picocu-mode"),
+        "windowId": headers.get("x-picocu-windowid"),
+        "displayId": headers.get("x-picocu-displayid"),
+        "width": headers.get("x-picocu-width"),
+        "height": headers.get("x-picocu-height"),
+        "durationMs": headers.get("x-picocu-durationms"),
+        "fallback": headers.get("x-picocu-fallback"),
+        "session": headers.get("x-picocu-session") or session_id,
+        "zoom": zoom_bounds_hdr,
+        "zoomBounds": zoom_bounds_hdr,
+        "diffMode": norm_diff_mode,
+        "dirtyBounds": dirty_bounds_hdr,
+        "fullSize": full_size_hdr,
+        "diffChanged": diff_changed_val,
+    }
+    print(json.dumps({k: v for k, v in meta.items() if v is not None}, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_run_steps(t: Transport, args: argparse.Namespace) -> int:
+    src = args.file
+    try:
+        if src == "-":
+            raw_text = sys.stdin.read()
+        else:
+            p = Path(src).expanduser()
+            if not p.is_file():
+                raise PicoCuError("Steps JSON file not found: {}".format(p))
+            raw_text = p.read_text(encoding="utf-8")
+        loaded = json.loads(raw_text)
+    except PicoCuError:
+        raise
+    except Exception as exc:
+        raise PicoCuError("Failed to parse steps JSON: {}".format(exc)) from None
+
+    disable_observe = bool(getattr(args, "no_observe", False)) or bool(getattr(args, "no_ax_verified", False))
+    since_arg = getattr(args, "since", None)
+
+    if isinstance(loaded, list):
+        payload: dict[str, Any] = {
+            "steps": loaded,
+            "stopOnError": not bool(getattr(args, "continue_on_error", False)),
+            "observe": not disable_observe,
+        }
+    elif isinstance(loaded, dict):
+        if not isinstance(loaded.get("steps"), list):
+            raise PicoCuError("Steps JSON object must contain a 'steps' array")
+        payload = dict(loaded)
+        if "observe" not in payload:
+            if "axVerified" in payload:
+                payload["observe"] = bool(payload.pop("axVerified"))
+            else:
+                payload["observe"] = not disable_observe
+        if getattr(args, "continue_on_error", False):
+            payload["stopOnError"] = False
+        if disable_observe:
+            payload["observe"] = False
+    else:
+        raise PicoCuError("Steps JSON must be a list of steps or an object containing 'steps'")
+
+    if since_arg is not None:
+        payload["sinceSnapshot"] = int(since_arg)
+
+    if not payload["steps"]:
+        raise PicoCuError("Steps list must not be empty")
+
+    # Normalize step 'op' alias to canonical 'action' without mutating unknown fields
+    normalized_steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(payload["steps"]):
+        if not isinstance(step, dict):
+            raise PicoCuError("steps[{}] must be a JSON object".format(idx))
+        sc = dict(step)
+        if not sc.get("action") and isinstance(sc.get("op"), str) and sc["op"].strip():
+            sc["action"] = sc["op"].strip()
+        normalized_steps.append(sc)
+    payload["steps"] = normalized_steps
+
+    default_timeout = max(90, len(normalized_steps) * 10 + 30)
+    raw_timeout = getattr(args, "timeout", None)
+    timeout = max(30, int(raw_timeout)) if raw_timeout is not None else default_timeout
+    status, _, body = t.http("POST", "/v1/run_steps", json_body=payload, timeout=timeout)
+    if status == 404:
+        err = {
+            "ok": False,
+            "code": "UNSUPPORTED_ENDPOINT",
+            "statusCode": 404,
+            "error": (
+                "POST /v1/run_steps is not supported by this PicoCU device version "
+                "(requires v0.4.0+ Skydive kernel). Fall back to individual click/type/scroll commands."
+            ),
+        }
+        print(json.dumps(err, ensure_ascii=False, indent=2))
+        return 1
+    _print_json_or_raw(body)
+    if status != 200:
+        return 1
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        if isinstance(parsed, dict):
+            tree_obj = parsed.get("tree")
+            if isinstance(tree_obj, dict):
+                sid = tree_obj.get("snapshotId")
+                if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0:
+                    try:
+                        save_last_snapshot_id(t.snapshot_file, sid)
+                    except Exception:
+                        pass
+            if parsed.get("ok") is False:
+                return 1
+    except Exception:
+        pass
+    return 0
+
+
+def cmd_clipboard_watch(
+    t: Transport,
+    args: argparse.Namespace,
+    *,
+    clipboard_writer: Any = write_host_clipboard,
+    stdout_stream: Any = None,
+    sleep_fn: Any = time.sleep,
+    backoff_base_sec: float = 1.0,
+    backoff_max_sec: float = 10.0,
+) -> int:
+    out_stream = stdout_stream if stdout_stream is not None else sys.stdout
+    after_seq = int(getattr(args, "after", 0) or 0)
+    wait_ms = max(0, min(int(getattr(args, "wait_ms", 25000)), 30000))
+    client_id = getattr(args, "client_id", None)
+    stdout_only = bool(getattr(args, "stdout_only", False))
+    once = bool(getattr(args, "once", False))
+    max_polls = getattr(args, "max_polls", None)
+    polls = 0
+    current_instance_id: str | None = None
+    paused_reason: str | None = None
+    backoff_attempt = 0
+
+    while True:
+        polls += 1
+        query: dict[str, Any] = {"after": after_seq, "waitMs": wait_ms}
+        if client_id:
+            query["clientId"] = client_id
+        if current_instance_id:
+            query["instance_id"] = current_instance_id
+        http_timeout = max(35, int(wait_ms / 1000) + 12)
+        status, _, body = t.http("GET", "/v1/clipboard/outbox", query=query, timeout=http_timeout)
+        if status == 404:
+            err = {
+                "ok": False,
+                "code": "UNSUPPORTED_ENDPOINT",
+                "statusCode": 404,
+                "error": (
+                    "GET /v1/clipboard/outbox is not supported by this PicoCU device version "
+                    "(requires v0.4.0+ Live Screen Copilot outbox)."
+                ),
+            }
+            out_stream.write(json.dumps(err, ensure_ascii=False, indent=2) + "\n")
+            out_stream.flush()
+            return 1
+        if status in (423, 429):
+            delay_sec = min(float(backoff_max_sec), float(backoff_base_sec) * (2 ** min(backoff_attempt, 6)))
+            backoff_attempt += 1
+            parsed_err: dict[str, Any] = {}
+            try:
+                raw_obj = json.loads(body.decode("utf-8"))
+                if isinstance(raw_obj, dict):
+                    parsed_err = raw_obj
+            except Exception:
+                pass
+            code = str(parsed_err.get("errorCode") or ("EMERGENCY_STOPPED" if status == 423 else "TOO_MANY_POLLERS"))
+            paused_reason = code
+            pause_rec = {
+                "ok": False,
+                "paused": True,
+                "statusCode": status,
+                "code": code,
+                "retryAfterSec": delay_sec,
+                "error": str(parsed_err.get("error") or ("Paused by emergency stop" if status == 423 else "Rate limited")),
+            }
+            out_stream.write(json.dumps(pause_rec, ensure_ascii=False) + "\n")
+            out_stream.flush()
+            if once or (max_polls is not None and polls >= int(max_polls)):
+                return 0
+            sleep_fn(delay_sec)
+            continue
+        if status != 200:
+            _print_json_or_raw(body)
+            return 1
+
+        if paused_reason is not None:
+            out_stream.write(json.dumps({"ok": True, "resumed": True, "previousCode": paused_reason}, ensure_ascii=False) + "\n")
+            out_stream.flush()
+            paused_reason = None
+        backoff_attempt = 0
+
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception as exc:
+            raise PicoCuError("Invalid JSON from /v1/clipboard/outbox: {}".format(exc)) from None
+
+        resp_instance_id = None
+        if isinstance(data, dict):
+            raw_inst = data.get("instance_id") or data.get("instanceId")
+            if isinstance(raw_inst, str) and raw_inst.strip():
+                resp_instance_id = raw_inst.strip()
+
+        items = data.get("items") if isinstance(data, dict) else []
+        if not isinstance(items, list):
+            items = []
+
+        # Detect device service restart via instance_id change and reset cursor so zero items are missed
+        if resp_instance_id is not None:
+            if current_instance_id is not None and resp_instance_id != current_instance_id:
+                current_instance_id = resp_instance_id
+                after_seq = 0
+                out_stream.write(
+                    json.dumps(
+                        {"ok": True, "event": "instance_reset", "instanceId": resp_instance_id},
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                out_stream.flush()
+                if not items:
+                    # Immediately re-poll from after=0 against the new instance without dropping items
+                    if max_polls is None or polls < int(max_polls):
+                        continue
+            else:
+                current_instance_id = resp_instance_id
+
+        cleaned_entries: list[tuple[str, Any, str, Any, str]] = []
+        max_seen_seq = after_seq
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get("id") or "").strip()
+            raw_text = str(item.get("text") or "")
+            kind = str(item.get("kind") or "text")
+            item_seq = item.get("seq")
+            if isinstance(item_seq, int) and not isinstance(item_seq, bool) and item_seq > max_seen_seq:
+                max_seen_seq = item_seq
+            cleaned_entries.append((item_id, item_seq, kind, item.get("host"), sanitize_clipboard_text(raw_text)))
+
+        acked_ids: list[str] = []
+        if stdout_only:
+            for item_id, item_seq, kind, host, clean_text in cleaned_entries:
+                record = {
+                    "ok": True,
+                    "id": item_id,
+                    "seq": item_seq,
+                    "kind": kind,
+                    "host": host,
+                    "text": clean_text,
+                    "destination": "stdout",
+                }
+                out_stream.write(json.dumps({k: v for k, v in record.items() if v is not None}, ensure_ascii=False) + "\n")
+                out_stream.flush()
+                if item_id:
+                    acked_ids.append(item_id)
+        elif len(cleaned_entries) == 1:
+            item_id, item_seq, kind, host, clean_text = cleaned_entries[0]
+            # Write sanitized text to host clipboard FIRST; NEVER execute or open URLs.
+            backend_used = clipboard_writer(clean_text)
+            if item_id:
+                acked_ids.append(item_id)
+            record = {
+                "ok": True,
+                "id": item_id,
+                "seq": item_seq,
+                "kind": kind,
+                "host": host,
+                "bytes": len(clean_text.encode("utf-8")),
+                "destination": backend_used,
+            }
+            out_stream.write(json.dumps({k: v for k, v in record.items() if v is not None}, ensure_ascii=False) + "\n")
+            out_stream.flush()
+        elif len(cleaned_entries) > 1:
+            # Merge multiple queued items into a single clipboard write so earlier items are never overwritten & lost.
+            merged_text = "\n\n".join(entry[4] for entry in cleaned_entries)
+            backend_used = clipboard_writer(merged_text)
+            merged_ids = [entry[0] for entry in cleaned_entries if entry[0]]
+            acked_ids.extend(merged_ids)
+            record = {
+                "ok": True,
+                "ids": merged_ids,
+                "mergedCount": len(cleaned_entries),
+                "seq": max_seen_seq,
+                "bytes": len(merged_text.encode("utf-8")),
+                "destination": backend_used,
+            }
+            out_stream.write(json.dumps(record, ensure_ascii=False) + "\n")
+            out_stream.flush()
+
+        # Acknowledge ONLY after clipboard/stdout write succeeded!
+        if acked_ids:
+            ack_payload: dict[str, Any] = {"ids": acked_ids}
+            if client_id:
+                ack_payload["clientId"] = client_id
+            ack_status, _, ack_body = t.http("POST", "/v1/clipboard/ack", json_body=ack_payload, timeout=15)
+            if ack_status == 423:
+                delay_sec = min(float(backoff_max_sec), float(backoff_base_sec) * (2 ** min(backoff_attempt, 6)))
+                backoff_attempt += 1
+                paused_reason = "EMERGENCY_STOPPED"
+                out_stream.write(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "paused": True,
+                            "statusCode": 423,
+                            "code": "EMERGENCY_STOPPED",
+                            "retryAfterSec": delay_sec,
+                            "error": "Ack deferred while emergency stopped",
+                        },
+                        ensure_ascii=False,
+                    )
+                    + "\n"
+                )
+                out_stream.flush()
+                if once or (max_polls is not None and polls >= int(max_polls)):
+                    return 0
+                sleep_fn(delay_sec)
+                continue
+            if ack_status != 200:
+                _print_json_or_raw(ack_body)
+                return 1
+
+        next_seq = data.get("next") if isinstance(data, dict) else None
+        if isinstance(next_seq, int) and not isinstance(next_seq, bool) and next_seq > max_seen_seq:
+            max_seen_seq = next_seq
+        after_seq = max_seen_seq
+
+        if once or (max_polls is not None and polls >= int(max_polls)):
+            return 0
+
+
+def cmd_action(t: Transport, payload: dict[str, Any]) -> int:
+    status, _, body = t.http("POST", "/v1/action", json_body=payload)
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_wait(t: Transport, args: argparse.Namespace) -> int:
+    q = _build_query_from_args(args)
+    if not q:
+        raise PicoCuError("wait requires at least one selector (--text / --contains / --desc / --id / --ref)")
+    status, _, body = t.http(
+        "POST",
+        "/v1/wait",
+        json_body={
+            "query": q,
+            "gone": args.gone,
+            "timeoutMs": args.timeout,
+            "pollMs": args.poll,
+        },
+        timeout=max(15, int(args.timeout / 1000) + 10),
+    )
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_wait_stable(t: Transport, args: argparse.Namespace) -> int:
+    payload: dict[str, Any] = {
+        "stableMs": int(args.stable_ms),
+        "timeoutMs": int(args.timeout),
+        "pollMs": int(args.poll),
+        "all": bool(args.all),
+        "includeTree": not bool(args.no_tree),
+        "format": args.format,
+    }
+    if getattr(args, "window", None) is not None:
+        payload["windowId"] = int(args.window)
+    if getattr(args, "pkg", None):
+        payload["pkg"] = args.pkg
+    status, _, body = t.http(
+        "POST",
+        "/v1/wait_stable",
+        json_body=payload,
+        timeout=max(15, int(args.timeout / 1000) + 10),
+    )
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        if isinstance(parsed, dict):
+            sid = parsed.get("snapshotId")
+            if isinstance(sid, int) and not isinstance(sid, bool) and sid > 0:
+                try:
+                    save_last_snapshot_id(t.snapshot_file, sid)
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_clipboard_get(t: Transport, args: argparse.Namespace) -> int:
+    query: dict[str, Any] = {
+        "maxLength": int(args.max_length),
+        "redact": "false" if getattr(args, "no_redact", False) else "true",
+    }
+    status, _, body = t.http("GET", "/v1/clipboard", query=query)
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_clipboard_set(t: Transport, args: argparse.Namespace) -> int:
+    if getattr(args, "stdin", False):
+        text = sys.stdin.read()
+    elif getattr(args, "value", None) is not None:
+        text = args.value
+    else:
+        raise PicoCuError("clipboard set requires text argument or --stdin")
+    payload: dict[str, Any] = {
+        "text": text,
+        "sensitive": bool(getattr(args, "sensitive", False)),
+    }
+    if getattr(args, "label", None):
+        payload["label"] = args.label
+    status, _, body = t.http("POST", "/v1/clipboard", json_body=payload)
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_events(t: Transport, args: argparse.Namespace) -> int:
+    status, _, body = t.http(
+        "GET",
+        "/v1/events",
+        query={"limit": args.limit, "sinceMs": args.since_ms},
+    )
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_key(t: Transport, args: argparse.Namespace) -> int:
+    out = t.adb_shell("input keyevent {}".format(args.keycode))
+    print(json.dumps({"ok": True, "keycode": args.keycode, "output": out.strip()}, ensure_ascii=False))
+    return 0
+
+
+def _split_component(component: str) -> tuple[str, str | None]:
+    if "/" in component:
+        pkg, act = component.split("/", 1)
+        return pkg.strip(), act.strip() or None
+    return component.strip(), None
+
+
+def _launch_via_http(t: Transport, component: str, clear_task: bool = False) -> int:
+    pkg, act = _split_component(component)
+    payload: dict[str, Any] = {"package": pkg, "clearTask": bool(clear_task)}
+    if act:
+        payload["activity"] = act
+    status, _, body = t.http("POST", "/v1/launch", json_body=payload)
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_launch(t: Transport, args: argparse.Namespace) -> int:
+    mode = t.effective_mode()
+    clear_task = bool(getattr(args, "clear_task", False))
+    if mode == "lan":
+        return _launch_via_http(t, args.component, clear_task=clear_task)
+
+    target = args.component
+    try:
+        if "/" in target:
+            out = t.adb_shell("am start -n {}".format(target))
+        else:
+            out = t.adb_shell("monkey -p {} -c android.intent.category.LAUNCHER 1".format(target))
+        print(json.dumps({"ok": True, "transport": "adb", "target": target, "output": out.strip()}, ensure_ascii=False))
+        return 0
+    except AdbUnavailableError:
+        if mode == "auto":
+            return _launch_via_http(t, target, clear_task=clear_task)
+        raise
+
+
+def cmd_package(t: Transport, args: argparse.Namespace) -> int:
+    status, _, body = t.http("GET", "/v1/package", query={"name": args.name})
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_diagnostics(t: Transport, args: argparse.Namespace) -> int:
+    pkg = (args.pkg or "dev.lethewind.bilispace").strip()
+    if getattr(args, "reset", False):
+        status, _, body = t.http("POST", "/v1/debug/diagnostics/reset", query={"pkg": pkg})
+        _print_json_or_raw(body)
+        return 0 if status == 200 else 1
+
+    query: dict[str, Any] = {
+        "pkg": pkg,
+        "kind": args.kind,
+    }
+    if getattr(args, "limit", None) is not None:
+        query["limit"] = args.limit
+    if getattr(args, "since_ms", None) is not None:
+        query["sinceMs"] = args.since_ms
+    status, _, body = t.http("GET", "/v1/debug/diagnostics", query=query)
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_safety(t: Transport, args: argparse.Namespace) -> int:
+    action = getattr(args, "action", "status") or "status"
+    if action == "status":
+        status, _, body = t.http("GET", "/v1/safety/status")
+    elif action == "stop":
+        payload = {"reason": args.reason} if getattr(args, "reason", None) else {}
+        status, _, body = t.http("POST", "/v1/safety/stop", json_body=payload)
+    elif action == "resume":
+        status, _, body = t.http("POST", "/v1/safety/resume", json_body={})
+    elif action in ("ball-on", "ball-off"):
+        status, _, body = t.http(
+            "POST",
+            "/v1/safety/copilot",
+            json_body={"visible": action == "ball-on"},
+        )
+    else:
+        raise PicoCuError("Unsupported safety action: {}".format(action))
+    _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def _poll_self_update_health(
+    t: Transport,
+    prev_version: str | None,
+    prev_version_code: int | None,
+    prev_uptime_ms: float | int | None = None,
+    expected_version: str | None = None,
+    expected_version_code: int | None = None,
+    poll_timeout_sec: float = 35.0,
+    poll_interval_sec: float = 1.5,
+) -> dict[str, Any] | None:
+    """
+    Polls /v1/health after a self-update disconnect.
+    Strictly requires an observed target version/versionCode match (when expected_* is provided)
+    or an actual versionName / versionCode change relative to pre-install health.
+    A bare service restart (uptime reset without version change) MUST NOT be treated as success.
+    """
+    del prev_uptime_ms  # intentionally unused: uptime reset alone cannot confirm a self-update
+    deadline = time.monotonic() + max(5.0, poll_timeout_sec)
+    while time.monotonic() < deadline:
+        try:
+            st, _, h_body = t.http("GET", "/v1/health", timeout=8)
+            if st == 200:
+                h = json.loads(h_body.decode("utf-8"))
+                if isinstance(h, dict) and h.get("ok") is True and h.get("serviceConnected") is True:
+                    new_ver = h.get("version")
+                    new_code = h.get("versionCode")
+                    if expected_version is not None or expected_version_code is not None:
+                        ver_match = (expected_version is None) or (new_ver == expected_version)
+                        code_match = (expected_version_code is None) or (new_code == expected_version_code)
+                        if ver_match and code_match:
+                            return h
+                    else:
+                        version_changed = (
+                            (prev_version_code is not None and new_code is not None and new_code != prev_version_code)
+                            or (prev_version is not None and new_ver is not None and new_ver != prev_version)
+                        )
+                        if version_changed:
+                            return h
+        except Exception:
+            pass
+        time.sleep(poll_interval_sec)
+    return None
+
+
+def cmd_install(t: Transport, args: argparse.Namespace) -> int:
+    query: dict[str, Any] = {
+        "autoConfirm": "true" if args.auto_confirm else "false",
+        "timeoutSec": args.timeout,
+    }
+    if args.expected_pkg:
+        query["expectedPkg"] = args.expected_pkg
+
+    expected_version = getattr(args, "expected_version", None)
+    expected_version_code = getattr(args, "expected_version_code", None)
+
+    is_self_update = args.expected_pkg == PKG_NAME
+    prev_version: str | None = None
+    prev_version_code: int | None = None
+    if is_self_update:
+        try:
+            st_pre, _, body_pre = t.http("GET", "/v1/health", timeout=8)
+            if st_pre == 200:
+                pre_h = json.loads(body_pre.decode("utf-8"))
+                if isinstance(pre_h, dict):
+                    prev_version = pre_h.get("version")
+                    prev_version_code = pre_h.get("versionCode")
+        except Exception:
+            pass
+
+    apk_path = Path(args.apk_path)
+    sha256_pre = None
+    size_pre = 0
+    if apk_path.is_file():
+        sha256_pre, size_pre = compute_file_sha256(apk_path)
+
+    try:
+        status, _, body, transport_used, sha256, size_bytes = t.http_upload_file(
+            "/v1/install",
+            args.apk_path,
+            query=query,
+            timeout=args.timeout,
+        )
+    except PicoCuError as e:
+        if not is_self_update:
+            raise
+        # Self-update (dev.lethewind.picocu) kills the running service process mid-install;
+        # poll /v1/health until the upgraded service reconnects and confirm actual version change.
+        poll_sec = min(max(20.0, float(args.timeout)), 60.0)
+        health = _poll_self_update_health(
+            t,
+            prev_version=prev_version,
+            prev_version_code=prev_version_code,
+            expected_version=expected_version,
+            expected_version_code=expected_version_code,
+            poll_timeout_sec=poll_sec,
+        )
+        if health is not None:
+            result = {
+                "ok": True,
+                "package": PKG_NAME,
+                "selfUpdate": True,
+                "status": "SELF_UPDATE_CONFIRMED",
+                "versionName": health.get("version"),
+                "versionCode": health.get("versionCode"),
+                "previousVersionName": prev_version,
+                "previousVersionCode": prev_version_code,
+                "expectedVersionName": expected_version,
+                "expectedVersionCode": expected_version_code,
+                "sha256": sha256_pre,
+                "sizeBytes": size_pre,
+                "transport": t.last_used_transport,
+                "disconnectDetail": str(e),
+            }
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        fail_out = {
+            "ok": False,
+            "package": PKG_NAME,
+            "selfUpdate": True,
+            "status": "SELF_UPDATE_NOT_CONFIRMED",
+            "error": (
+                "Self-update did not observe an expected version/versionCode upgrade before timeout "
+                "(previous version={} code={}, expected version={} code={}): {}"
+            ).format(prev_version, prev_version_code, expected_version, expected_version_code, e),
+            "previousVersionName": prev_version,
+            "previousVersionCode": prev_version_code,
+            "expectedVersionName": expected_version,
+            "expectedVersionCode": expected_version_code,
+            "sha256": sha256_pre,
+            "sizeBytes": size_pre,
+        }
+        print(json.dumps(fail_out, ensure_ascii=False, indent=2))
+        return 1
+
+    try:
+        parsed = json.loads(body.decode("utf-8"))
+        if isinstance(parsed, dict):
+            parsed.setdefault("transport", transport_used)
+            parsed.setdefault("sha256", sha256)
+            parsed.setdefault("sizeBytes", size_bytes)
+            if is_self_update:
+                parsed.setdefault("selfUpdate", True)
+                if status == 200 and parsed.get("ok") is True:
+                    new_ver = parsed.get("versionName")
+                    new_code = parsed.get("versionCode")
+                    if (
+                        (expected_version is not None and new_ver != expected_version)
+                        or (expected_version_code is not None and new_code != expected_version_code)
+                    ):
+                        parsed["ok"] = False
+                        parsed["status"] = "SELF_UPDATE_VERSION_MISMATCH"
+                        parsed["error"] = (
+                            "Installed version ({} / code={}) does not match expected ({} / code={})"
+                        ).format(new_ver, new_code, expected_version, expected_version_code)
+                        print(json.dumps(parsed, ensure_ascii=False, indent=2))
+                        return 1
+            print(json.dumps(parsed, ensure_ascii=False, indent=2))
+        else:
+            _print_json_or_raw(body)
+    except Exception:
+        _print_json_or_raw(body)
+    return 0 if status == 200 else 1
+
+
+def cmd_lan_discover(t: Transport, args: argparse.Namespace) -> int:
+    token = load_lan_token(t.token_file)
+    devices = discover_lan_devices(
+        target=t.target,
+        timeout=args.timeout,
+        token=token,
+        relay_host=t.relay_host,
+        relay_ssh_config=t.relay_ssh_config,
+    )
+    cached = False
+    if devices and not args.no_cache:
+        save_lan_endpoint(t.endpoint_file, devices[0])
+        cached = True
+    out = {
+        "ok": len(devices) > 0,
+        "count": len(devices),
+        "tokenVerified": bool(token),
+        "cached": cached,
+        "cacheFile": str(t.endpoint_file),
+        "devices": [redact_device_for_output(d, show_ip=args.show_ip) for d in devices],
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0 if devices else 1
+
+
+def cmd_lan_bootstrap(t: Transport, _args: argparse.Namespace) -> int:
+    # 1. Read token through protected ADB run-as (inaccessible to third-party apps)
+    token = t.fetch_token_via_adb()
+    _write_secret_file(t.token_file, token + "\n")
+
+    # 2. Grant unknown-sources install appop via ADB
+    appops_out = t.adb_shell("appops set {} REQUEST_INSTALL_PACKAGES allow".format(PKG_NAME)).strip()
+
+    # 3. Explicitly enable LAN bridge via authenticated loopback POST /v1/lan/enable
+    en_status, _, en_body = t._http_adb(
+        "POST",
+        "/v1/lan/enable",
+        json_body={"enabled": True},
+        timeout=15,
+        require_auth=True,
+    )
+    if en_status != 200:
+        _print_json_or_raw(en_body)
+        return 1
+    cfg = json.loads(en_body.decode("utf-8"))
+
+    # 4. Read REAL on-device canRequestPackageInstalls from authenticated GET /v1/health
+    h_status, _, h_body = t._http_adb("GET", "/v1/health", timeout=15, require_auth=True)
+    if h_status != 200:
+        _print_json_or_raw(h_body)
+        return 1
+    health = json.loads(h_body.decode("utf-8"))
+    can_install = bool(health.get("canRequestPackageInstalls", False))
+
+    summary = {
+        "ok": True,
+        "target": t.target,
+        "tokenFile": str(t.token_file),
+        "tokenFileMode": "0600",
+        "tokenPreview": _mask_token(token),
+        "lanEnabled": bool(cfg.get("lanEnabled", False)),
+        "lanRunning": bool(cfg.get("lanRunning", False)),
+        "lanPort": cfg.get("lanPort", LAN_DEVICE_PORT),
+        "discoveryPort": cfg.get("discoveryPort", DISCOVERY_UDP_PORT),
+        "canRequestPackageInstalls": can_install,
+        "installPermissionGranted": can_install,
+        "appopsOutput": appops_out,
+    }
+    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    return 0
+
+
+def cmd_open_settings(t: Transport, _args: argparse.Namespace) -> int:
+    out = t.adb_shell("am start -a android.settings.ACCESSIBILITY_SETTINGS")
+    print(json.dumps({"ok": True, "action": "ACCESSIBILITY_SETTINGS", "output": out.strip()}, ensure_ascii=False))
+    return 0
+
+
+def cmd_doctor(t: Transport, _args: argparse.Namespace) -> int:
+    mode = t.effective_mode()
+    report: dict[str, Any] = {
+        "target": t.target,
+        "transportMode": mode,
+        "package": PKG_NAME,
+    }
+
+    # 1. ADB channel check (unless explicitly pico-lan / lan-only)
+    adb_info: dict[str, Any] = {"checked": mode != "lan"}
+    if mode != "lan":
+        try:
+            pkg_out = t.adb_shell("pm path {}".format(PKG_NAME)).strip()
+            adb_info["installed"] = "package:" in pkg_out
+            enabled_out = t.adb_shell("settings get secure enabled_accessibility_services").strip()
+            adb_info["enabledInSettings"] = SERVICE_COMPONENT in enabled_out
+            status, _, body = t._http_adb("GET", "/v1/health", timeout=10, require_auth=True)
+            adb_info["bridgeHttpStatus"] = status
+            adb_info["health"] = json.loads(body.decode("utf-8"))
+        except Exception as e:
+            adb_info["bridgeHttpStatus"] = 0
+            adb_info["error"] = str(e)
+    report["adb"] = adb_info
+
+    # Keep top-level legacy fields for backward compatibility when ADB succeeded
+    if "installed" in adb_info:
+        report["installed"] = adb_info["installed"]
+    if "enabledInSettings" in adb_info:
+        report["enabledInSettings"] = adb_info["enabledInSettings"]
+    if adb_info.get("bridgeHttpStatus") == 200:
+        report["bridgeHttpStatus"] = 200
+        report["health"] = adb_info["health"]
+
+    # 2. LAN channel check (unless explicitly adb-only or emulator)
+    lan_info: dict[str, Any] = {"checked": mode != "adb" and t.target != "emulator"}
+    if lan_info["checked"]:
+        token = load_lan_token(t.token_file)
+        lan_info["tokenConfigured"] = bool(token)
+        lan_info["tokenPreview"] = _mask_token(token)
+        cached = load_lan_endpoint(t.endpoint_file)
+        if cached:
+            lan_info["cachedEndpoint"] = {
+                "hostMasked": _mask_ip(cached.get("host")),
+                "port": cached.get("port", LAN_DEVICE_PORT),
+                "model": cached.get("model"),
+                "version": cached.get("version"),
+            }
+        try:
+            p_status, _, p_body = t._http_lan("GET", "/v1/ping", timeout=8, require_auth=False)
+            lan_info["pingStatus"] = p_status
+            lan_info["ping"] = json.loads(p_body.decode("utf-8"))
+        except Exception as e:
+            lan_info["pingStatus"] = 0
+            lan_info["pingError"] = str(e)
+
+        if token:
+            try:
+                h_status, _, h_body = t._http_lan("GET", "/v1/health", timeout=10, require_auth=True)
+                lan_info["bridgeHttpStatus"] = h_status
+                lan_info["health"] = json.loads(h_body.decode("utf-8"))
+            except Exception as e:
+                lan_info["bridgeHttpStatus"] = 0
+                lan_info["error"] = str(e)
+        else:
+            lan_info["bridgeHttpStatus"] = 0
+            lan_info["error"] = "Token not configured; run `pico-cu lan-bootstrap` or set PICOCU_TOKEN"
+    report["lan"] = lan_info
+
+    if "bridgeHttpStatus" not in report:
+        report["bridgeHttpStatus"] = lan_info.get("bridgeHttpStatus", 0)
+        if "health" in lan_info:
+            report["health"] = lan_info["health"]
+
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    adb_ok = adb_info.get("bridgeHttpStatus") == 200
+    lan_ok = lan_info.get("bridgeHttpStatus") == 200
+    if mode == "adb":
+        return 0 if adb_ok else 1
+    if mode == "lan":
+        return 0 if lan_ok else 1
+    return 0 if (adb_ok or lan_ok) else 1
+
+
+def _add_selector_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--ref", help="Node ref from previous tree snapshot (e.g. @12)")
+    p.add_argument("--snapshot-id", type=int, help="Optional snapshotId to strictly bind --ref")
+    p.add_argument("--window", type=int, help="Target accessibility window ID")
+    p.add_argument("--pkg", help="Filter by package name")
+    p.add_argument("--text", help="Exact text match")
+    p.add_argument("--contains", help="Case-insensitive text substring match")
+    p.add_argument("--desc", help="Exact contentDescription match")
+    p.add_argument("--desc-contains", help="Substring contentDescription match")
+    p.add_argument("--id", help="View resource ID suffix match")
+    p.add_argument("--cls", help="Class name or short class match")
+    p.add_argument("--index", type=int, default=0, help="Match index (default 0)")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pico-cu", description="PICO OS 6.4 Computer Use CLI")
+    p.add_argument(
+        "--target",
+        choices=["pico", "pico-lan", "emulator", "local"],
+        default="pico",
+        help="Target device (default: pico)",
+    )
+    p.add_argument(
+        "--transport",
+        choices=["auto", "adb", "lan"],
+        default="auto",
+        help="Transport channel: auto (ADB then LAN fallback), adb, or lan",
+    )
+    p.add_argument("--serial", help="Explicit ADB serial (optional)")
+    p.add_argument("--lan-host", help="Optional explicit LAN host IP (normally auto-discovered)")
+    p.add_argument("--lan-port", type=int, default=LAN_DEVICE_PORT, help="LAN HTTP port (default: 18768)")
+    p.add_argument("--token-file", help="Path to LAN Bearer token file")
+    p.add_argument("--relay-host", help="Optional SSH relay host alias (overrides PICOCU_RELAY_HOST; disabled by default)")
+    p.add_argument("--relay-ssh-config", help="Optional SSH config file for --relay-host (overrides PICOCU_RELAY_SSH_CONFIG)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("status", help="Check PicoCU bridge health and capabilities")
+    sub.add_parser("windows", help="List all spatial/interactive windows")
+    sub.add_parser("open-settings", help="Open Accessibility Settings on device")
+    sub.add_parser("doctor", help="Run full ADB & LAN installation/service/bridge diagnostics")
+    sub.add_parser("lan-bootstrap", help="Sync Bearer token via protected ADB run-as, enable LAN, and grant install appops")
+
+    p_disc = sub.add_parser("lan-discover", help="Discover PicoCU headsets on LAN via V2 HMAC UDP 18769")
+    p_disc.add_argument("--timeout", type=float, default=3.0, help="Discovery wait seconds (default: 3.0)")
+    p_disc.add_argument("--show-ip", action="store_true", help="Explicitly show plaintext LAN IP in output")
+    p_disc.add_argument("--no-cache", action="store_true", help="Do not update cached LAN endpoint file")
+
+    p_pkg = sub.add_parser("package", help="Query installed package version info via bridge HTTP")
+    p_pkg.add_argument("name", help="Android package name (e.g. dev.lethewind.bilispace)")
+
+    p_diag = sub.add_parser(
+        "diagnostics",
+        help="Query DebugBridge v1 read-only diagnostics from whitelisted dev.lethewind.* apps",
+    )
+    p_diag.add_argument(
+        "--pkg",
+        default="dev.lethewind.bilispace",
+        help="Whitelisted target package name (default: dev.lethewind.bilispace)",
+    )
+    p_diag.add_argument(
+        "--kind",
+        choices=["summary", "events", "last_crash"],
+        default="summary",
+        help="Diagnostics payload kind (default: summary)",
+    )
+    p_diag.add_argument("--limit", type=int, help="Optional maximum event count")
+    p_diag.add_argument("--since-ms", type=int, help="Optional epoch ms lower bound")
+    p_diag.add_argument(
+        "--reset",
+        action="store_true",
+        help="Trigger controlled diagnostics reset via POST /v1/debug/diagnostics/reset",
+    )
+
+    p_safety = sub.add_parser(
+        "safety",
+        help="Inspect or control on-device safety guard, emergency stop, and companion copilot ball",
+    )
+    p_safety.add_argument(
+        "action",
+        nargs="?",
+        choices=["status", "stop", "resume", "ball-on", "ball-off"],
+        default="status",
+        help="Safety action: status (default), stop, resume (loopback 127.0.0.1 / ADB only; forbidden on LAN), ball-on (open PICO spatial_companion window or Android floating ball), ball-off (close)",
+    )
+    p_safety.add_argument("--reason", help="Optional stop reason recorded on 'safety stop'")
+
+    p_inst = sub.add_parser("install", help="Stream-upload and install APK over LAN or ADB bridge")
+    p_inst.add_argument("apk_path", help="Local path to APK file")
+    p_inst.add_argument("--expected-pkg", help="Expected Android package name to verify before install")
+    p_inst.add_argument("--expected-version", help="Optional target versionName required to confirm self-update")
+    p_inst.add_argument("--expected-version-code", type=int, help="Optional target versionCode required to confirm self-update")
+    p_inst.add_argument(
+        "--auto-confirm",
+        action="store_true",
+        help="Auto-confirm installer prompt via AccessibilityService (whitelisted dev.lethewind.* only)",
+    )
+    p_inst.add_argument("--timeout", type=int, default=60, help="Install timeout in seconds (default: 60)")
+
+    p_tree = sub.add_parser("tree", help="Dump UI accessibility tree with @ref handles")
+    p_tree.add_argument("--window", type=int)
+    p_tree.add_argument("--pkg")
+    p_tree.add_argument("--all", action="store_true", help="Include all interactive windows")
+    p_tree.add_argument("--json", action="store_true", help="Raw JSON instead of compact text")
+    p_tree.add_argument("--interactive", action="store_true", help="Interactive/labeled nodes only")
+    p_tree.add_argument("--include-invisible", action="store_true")
+    p_tree.add_argument("--max-depth", type=int, default=30)
+    p_tree.add_argument("--max-nodes", type=int, default=800)
+    p_tree.add_argument("--since", type=int, help="Optional snapshotId for Skydive incremental tree diff (sinceSnapshot)")
+
+    p_shot = sub.add_parser("shot", help="Capture window, display, or PICO native XR FOV screenshot")
+    p_shot.add_argument("-o", "--output", required=True, help="Output image file path")
+    p_shot.add_argument("--mode", choices=["auto", "pico-xr", "window", "display"], default="auto")
+    p_shot.add_argument("--window", type=int)
+    p_shot.add_argument("--pkg")
+    p_shot.add_argument("--display", type=int, default=0)
+    p_shot.add_argument("--format", choices=["png", "jpeg", "webp"], default="png")
+    p_shot.add_argument("--quality", type=int, default=85)
+    p_shot.add_argument("--max-width", type=int, help="Optional downscale width (pico-xr defaults to 1280; 0=original)")
+    p_shot.add_argument("--cleanup", action="store_true", help="Remove temporary device screenshot after pulling (pico-xr)")
+    p_shot.add_argument("--diff", action="store_true", help="Request Skydive visual diff against previous session frame")
+    p_shot.add_argument("--session", help="Session ID used with --diff")
+    p_shot.add_argument("--zoom", help="Lossless region crop x,y,w,h (Skydive v0.4.0+)")
+
+    p_steps = sub.add_parser("run-steps", help="Execute a batch of safe actions via POST /v1/run_steps (Skydive v0.4.0+)")
+    p_steps.add_argument("--file", required=True, help="Path to steps JSON file (or '-' for stdin)")
+    p_steps.add_argument("--continue-on-error", action="store_true", help="Set stopOnError=false")
+    p_steps.add_argument("--no-observe", action="store_true", help="Disable per-step semantic observation (observe=false)")
+    p_steps.add_argument("--no-ax-verified", action="store_true", help="Alias for --no-observe")
+    p_steps.add_argument("--since", type=int, help="Optional snapshotId to return incremental tree diff after batch")
+    p_steps.add_argument("--timeout", type=int, default=None, help="HTTP timeout seconds (default: dynamic >= 90s)")
+
+    p_clip = sub.add_parser("clipboard", help="Controlled wireless clipboard sync (get/set/watch)")
+    clip_sub = p_clip.add_subparsers(dest="clipboard_cmd", required=True)
+    p_clip_watch = clip_sub.add_parser("watch", help="Long-poll /v1/clipboard/outbox and write sanitized text to host clipboard")
+    p_clip_watch.add_argument("--after", type=int, default=0, help="Starting sequence number (default: 0)")
+    p_clip_watch.add_argument("--wait-ms", type=int, default=25000, help="Long-poll wait time in ms (default: 25000)")
+    p_clip_watch.add_argument("--client-id", help="Optional target clientId filter")
+    p_clip_watch.add_argument("--stdout-only", action="store_true", help="Print sanitized items to stdout instead of writing clipboard")
+    p_clip_watch.add_argument("--once", action="store_true", help="Run a single poll cycle and exit")
+    p_clip_watch.add_argument("--max-polls", type=int, help="Optional maximum number of poll cycles")
+
+    p_clip_get = clip_sub.add_parser("get", help="Read device clipboard via authenticated GET /v1/clipboard (bounded & redacted)")
+    p_clip_get.add_argument("--max-length", type=int, default=4096, help="Maximum characters to return (default: 4096)")
+    p_clip_get.add_argument("--no-redact", action="store_true", help="Disable regex credential redaction (EXTRA_IS_SENSITIVE still masked)")
+
+    p_clip_set = clip_sub.add_parser("set", help="Write text to device clipboard via authenticated POST /v1/clipboard")
+    p_clip_set.add_argument("value", nargs="?", help="Text to write to device clipboard (or pass --stdin)")
+    p_clip_set.add_argument("--stdin", action="store_true", help="Read clipboard text from stdin")
+    p_clip_set.add_argument("--label", help="Optional Android ClipData label")
+    p_clip_set.add_argument("--sensitive", action="store_true", help="Attach EXTRA_IS_SENSITIVE flag to hide clipboard preview")
+
+    p_tap = sub.add_parser("tap", help="Tap at screen coordinates")
+    p_tap.add_argument("x", type=float)
+    p_tap.add_argument("y", type=float)
+    p_tap.add_argument("--duration", type=int, default=50)
+
+    p_dtap = sub.add_parser("double-tap", help="Double-tap at screen coordinates")
+    p_dtap.add_argument("x", type=float)
+    p_dtap.add_argument("y", type=float)
+
+    p_lp = sub.add_parser("long-press", help="Long-press at screen coordinates")
+    p_lp.add_argument("x", type=float)
+    p_lp.add_argument("y", type=float)
+    p_lp.add_argument("--duration", type=int, default=650)
+
+    p_sw = sub.add_parser("swipe", help="Swipe between two points")
+    p_sw.add_argument("x1", type=float)
+    p_sw.add_argument("y1", type=float)
+    p_sw.add_argument("x2", type=float)
+    p_sw.add_argument("y2", type=float)
+    p_sw.add_argument("--duration", type=int, default=300)
+
+    p_pinch = sub.add_parser("pinch", help="Two-finger pinch gesture")
+    p_pinch.add_argument("cx", type=float)
+    p_pinch.add_argument("cy", type=float)
+    p_pinch.add_argument("r1", type=float)
+    p_pinch.add_argument("r2", type=float)
+    p_pinch.add_argument("--duration", type=int, default=350)
+
+    p_click = sub.add_parser("click", help="Click UI node by @ref or selector")
+    _add_selector_args(p_click)
+    p_click.add_argument("--long", action="store_true")
+    p_click.add_argument("--no-fallback-tap", action="store_true")
+
+    p_type = sub.add_parser("type", help="Input UTF-8/Chinese text into target or focused node")
+    p_type.add_argument("value", help="Text to set (supports Chinese/Unicode)")
+    _add_selector_args(p_type)
+    p_type.add_argument("--submit", action="store_true", help="Trigger IME enter after input")
+
+    p_scroll = sub.add_parser("scroll", help="Scroll a scrollable node")
+    _add_selector_args(p_scroll)
+    p_scroll.add_argument("--dir", choices=["forward", "backward"], default="forward")
+
+    p_global = sub.add_parser("global", help="Trigger Android global action")
+    p_global.add_argument(
+        "name",
+        choices=[
+            "back",
+            "home",
+            "recents",
+            "notifications",
+            "quick_settings",
+            "take_screenshot",
+            "dismiss_notification_shade",
+        ],
+    )
+
+    p_wait = sub.add_parser("wait", help="Wait for a UI node to appear or disappear")
+    _add_selector_args(p_wait)
+    p_wait.add_argument("--gone", action="store_true")
+    p_wait.add_argument("--timeout", type=int, default=5000)
+    p_wait.add_argument("--poll", type=int, default=150)
+
+    p_ws = sub.add_parser("wait-stable", help="Wait until the UI tree fingerprint stays unchanged for stable-ms (POST /v1/wait_stable)")
+    p_ws.add_argument("--stable-ms", type=int, default=400, help="Required unchanged duration in ms (default: 400)")
+    p_ws.add_argument("--timeout", type=int, default=5000, help="Maximum wait timeout in ms (default: 5000)")
+    p_ws.add_argument("--poll", type=int, default=100, help="Polling interval in ms (default: 100)")
+    p_ws.add_argument("--window", type=int, help="Optional target window ID")
+    p_ws.add_argument("--pkg", help="Optional package filter")
+    p_ws.add_argument("--all", action="store_true", help="Include all interactive windows")
+    p_ws.add_argument("--format", choices=["compact", "json", "none"], default="compact", help="Tree format returned on stability")
+    p_ws.add_argument("--no-tree", action="store_true", help="Omit tree payload and return only hash/timing metadata")
+
+    p_ev = sub.add_parser("events", help="Fetch recent accessibility events")
+    p_ev.add_argument("--limit", type=int, default=30)
+    p_ev.add_argument("--since-ms", type=int, default=0)
+
+    p_key = sub.add_parser("key", help="Send ADB keyevent (e.g. DPAD_RIGHT, SPACE, BUTTON_B)")
+    p_key.add_argument("keycode")
+
+    p_launch = sub.add_parser("launch", help="Launch app package or component (uses HTTP in LAN mode)")
+    p_launch.add_argument("component")
+    p_launch.add_argument("--clear-task", action="store_true", help="Add FLAG_ACTIVITY_CLEAR_TASK (HTTP launch)")
+
+    return p
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    t = Transport(
+        target=args.target,
+        serial=args.serial,
+        transport=args.transport,
+        lan_host=args.lan_host,
+        lan_port=args.lan_port,
+        token_file=args.token_file,
+        relay_host=args.relay_host,
+        relay_ssh_config=args.relay_ssh_config,
+    )
+
+    try:
+        if args.cmd == "status":
+            return cmd_status(t, args)
+        if args.cmd == "windows":
+            return cmd_windows(t, args)
+        if args.cmd == "tree":
+            return cmd_tree(t, args)
+        if args.cmd == "shot":
+            return cmd_shot(t, args)
+        if args.cmd == "run-steps":
+            return cmd_run_steps(t, args)
+        if args.cmd == "clipboard":
+            if args.clipboard_cmd == "watch":
+                return cmd_clipboard_watch(t, args)
+            if args.clipboard_cmd == "get":
+                return cmd_clipboard_get(t, args)
+            if args.clipboard_cmd == "set":
+                return cmd_clipboard_set(t, args)
+            raise PicoCuError("Unknown clipboard subcommand: {}".format(args.clipboard_cmd))
+        if args.cmd == "tap":
+            return cmd_action(t, {"type": "tap", "x": args.x, "y": args.y, "durationMs": args.duration})
+        if args.cmd == "double-tap":
+            return cmd_action(t, {"type": "double_tap", "x": args.x, "y": args.y})
+        if args.cmd == "long-press":
+            return cmd_action(t, {"type": "long_press", "x": args.x, "y": args.y, "durationMs": args.duration})
+        if args.cmd == "swipe":
+            return cmd_action(
+                t,
+                {
+                    "type": "swipe",
+                    "x1": args.x1,
+                    "y1": args.y1,
+                    "x2": args.x2,
+                    "y2": args.y2,
+                    "durationMs": args.duration,
+                },
+            )
+        if args.cmd == "pinch":
+            return cmd_action(
+                t,
+                {
+                    "type": "pinch",
+                    "cx": args.cx,
+                    "cy": args.cy,
+                    "startRadius": args.r1,
+                    "endRadius": args.r2,
+                    "durationMs": args.duration,
+                },
+            )
+        if args.cmd == "click":
+            q = _build_query_from_args(args)
+            if not q:
+                raise PicoCuError("click requires --ref or a selector (--text / --contains / --desc / --id)")
+            if q.get("ref") and "snapshotId" not in q:
+                cached_sid = load_last_snapshot_id(t.snapshot_file)
+                if cached_sid is None:
+                    raise PicoCuError(
+                        "click --ref requires --snapshot-id (or run `pico-cu tree` first to record the latest snapshotId)"
+                    )
+                q["snapshotId"] = cached_sid
+            # Disable coordinate tap fallback when targeting by --ref (P1-2)
+            fallback_tap = False if getattr(args, "ref", None) else (not args.no_fallback_tap)
+            return cmd_action(
+                t,
+                {
+                    "type": "long_click_node" if args.long else "click_node",
+                    "query": q,
+                    "fallbackTap": fallback_tap,
+                },
+            )
+        if args.cmd == "type":
+            payload: dict[str, Any] = {"type": "set_text", "text": args.value, "submit": args.submit}
+            q = _build_query_from_args(args)
+            if q:
+                if q.get("ref") and "snapshotId" not in q:
+                    cached_sid = load_last_snapshot_id(t.snapshot_file)
+                    if cached_sid is None:
+                        raise PicoCuError(
+                            "type --ref requires --snapshot-id (or run `pico-cu tree` first to record the latest snapshotId)"
+                        )
+                    q["snapshotId"] = cached_sid
+                payload["query"] = q
+            return cmd_action(t, payload)
+        if args.cmd == "scroll":
+            q = _build_query_from_args(args)
+            if not q:
+                raise PicoCuError("scroll requires --ref or a selector")
+            if q.get("ref") and "snapshotId" not in q:
+                cached_sid = load_last_snapshot_id(t.snapshot_file)
+                if cached_sid is None:
+                    raise PicoCuError(
+                        "scroll --ref requires --snapshot-id (or run `pico-cu tree` first to record the latest snapshotId)"
+                    )
+                q["snapshotId"] = cached_sid
+            return cmd_action(
+                t,
+                {
+                    "type": "scroll_forward" if args.dir == "forward" else "scroll_backward",
+                    "query": q,
+                },
+            )
+        if args.cmd == "global":
+            return cmd_action(t, {"type": "global", "globalAction": args.name})
+        if args.cmd == "wait":
+            return cmd_wait(t, args)
+        if args.cmd == "wait-stable":
+            return cmd_wait_stable(t, args)
+        if args.cmd == "events":
+            return cmd_events(t, args)
+        if args.cmd == "key":
+            return cmd_key(t, args)
+        if args.cmd == "launch":
+            return cmd_launch(t, args)
+        if args.cmd == "package":
+            return cmd_package(t, args)
+        if args.cmd == "diagnostics":
+            return cmd_diagnostics(t, args)
+        if args.cmd == "safety":
+            return cmd_safety(t, args)
+        if args.cmd == "install":
+            return cmd_install(t, args)
+        if args.cmd == "lan-discover":
+            return cmd_lan_discover(t, args)
+        if args.cmd == "lan-bootstrap":
+            return cmd_lan_bootstrap(t, args)
+        if args.cmd == "open-settings":
+            return cmd_open_settings(t, args)
+        if args.cmd == "doctor":
+            return cmd_doctor(t, args)
+        raise PicoCuError("Unknown command: {}".format(args.cmd))
+    except PicoCuError as e:
+        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

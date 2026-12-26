@@ -1,0 +1,159 @@
+package dev.lethewind.picocu
+
+import android.accessibilityservice.AccessibilityService
+import android.graphics.Rect
+import android.view.accessibility.AccessibilityEvent
+import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
+import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+/** Exercises the real extractor / executor code against fake accessibility nodes. */
+class RefDriftAndFallbackTest {
+    private class FakeNode(
+        val label: String?,
+        val id: String? = null,
+        val kids: MutableList<FakeNode> = mutableListOf(),
+        var alive: Boolean = true,
+    ) : AccessibilityNodeInfo() {
+        var clicks = 0
+        override fun refresh() = alive
+        override fun getPackageName(): CharSequence = "com.example"
+        override fun getClassName(): CharSequence = "android.widget.TextView"
+        override fun getText(): CharSequence? = label
+        override fun getContentDescription(): CharSequence? = null
+        override fun getHintText(): CharSequence? = null
+        override fun getViewIdResourceName(): String? = id
+        override fun getChildCount() = kids.size
+        override fun getChild(index: Int): AccessibilityNodeInfo = kids[index]
+        override fun getParent(): AccessibilityNodeInfo? = null
+        override fun getWindowId() = 5
+        override fun getInputType() = 0
+        override fun getActionList(): List<AccessibilityAction> = emptyList()
+        override fun getBoundsInScreen(outBounds: Rect) {
+            outBounds.left = 0; outBounds.top = 0; outBounds.right = 100; outBounds.bottom = 100
+        }
+        override fun performAction(action: Int): Boolean = false.also { clicks++ }
+        override fun isVisibleToUser() = true
+        override fun isPassword() = false
+        override fun isEditable() = false
+        override fun isClickable() = true
+        override fun isLongClickable() = false
+        override fun isScrollable() = false
+        override fun isCheckable() = false
+        override fun isChecked() = false
+        override fun isSelected() = false
+        override fun isFocused() = false
+        override fun isEnabled() = true
+    }
+
+    private class FakeService(var root: FakeNode) : AccessibilityService() {
+        override fun getWindows(): List<AccessibilityWindowInfo> = emptyList()
+        override fun getRootInActiveWindow(): AccessibilityNodeInfo = root
+        override fun onAccessibilityEvent(event: AccessibilityEvent?) = Unit
+        override fun onInterrupt() = Unit
+    }
+
+    private val allow = mapOf<Int, GuardVerdict>(5 to GuardVerdict.Allow)
+
+    @Test
+    fun windowAbsentFromVerdictsIsHiddenAtTreeBuildTime() {
+        val service = FakeService(FakeNode("root", kids = mutableListOf(FakeNode("secret"))))
+        val hidden = UiTreeExtractor().dumpTree(service, windowVerdicts = mapOf(99 to GuardVerdict.Allow))
+        assertNull(hidden.windows.single().root)
+        assertEquals(0, hidden.totalNodes)
+        assertEquals(2, UiTreeExtractor().dumpTree(service, windowVerdicts = allow).totalNodes)
+    }
+
+    @Test
+    fun emptyWindowListNeverAuthorizesScreenshotsButStillGuardsActions() {
+        val facts = WindowFactsCollector.collectWindows(FakeService(FakeNode("支付密码")))
+        assertTrue(facts.single().synthesized)
+        val guard = SensitiveScreenGuard()
+        val harmless = WindowFactsCollector.collectWindows(FakeService(FakeNode("hello")))
+        for (op in listOf(GuardOperation.SCREENSHOT_DISPLAY, GuardOperation.SCREENSHOT_WINDOW)) {
+            val v = guard.evaluate(GuardRequest(op, targetWindowId = 5, targetDisplayId = 0), harmless, DeviceFacts())
+            assertEquals(SensitiveScreenGuard.RULE_WINDOW_UNKNOWN, (v as GuardVerdict.Deny).ruleId)
+        }
+        assertTrue(guard.evaluate(GuardRequest(GuardOperation.CLICK), facts, DeviceFacts()).isDenied)
+        assertFalse(guard.evaluate(GuardRequest(GuardOperation.CLICK), harmless, DeviceFacts()).isDenied)
+    }
+
+    @Test
+    fun expiredRefRebindsOnlyToAUniqueAllowedMatchInTheSameWindow() {
+        val target = FakeNode("确定", "id/ok")
+        val service = FakeService(FakeNode("root", kids = mutableListOf(target)))
+        val x = UiTreeExtractor()
+        val snap = x.dumpTree(service, windowVerdicts = allow).snapshotId
+        target.alive = false
+        assertTrue(x.resolveRefDetailed("@1", snap) is RefLookupResult.NodeExpired)
+
+        fun relocate(root: FakeNode?, allowed: Boolean = true) =
+            x.relocateExpiredRef(service, "@1", snap, { if (it == 5) root else null }) { _, _ -> allowed }
+        val fresh = FakeNode("确定", "id/ok")
+        assertNull("window gone", relocate(null))
+        assertNull("not found", relocate(FakeNode("root", kids = mutableListOf(FakeNode("确定 ", "id/ok")))))
+        assertNull("ambiguous", relocate(FakeNode("root", kids = mutableListOf(fresh, FakeNode("确定", "id/ok")))))
+        assertNull("guard refused", relocate(FakeNode("root", kids = mutableListOf(fresh)), allowed = false))
+        assertTrue(x.resolveRefDetailed("@1", snap) is RefLookupResult.NodeExpired)
+
+        assertSame(fresh, relocate(FakeNode("root", kids = mutableListOf(fresh)))?.node)
+        assertTrue("rebound ref is live again", x.resolveRefDetailed("@1", snap) is RefLookupResult.Found)
+    }
+
+    @Test
+    fun classNameAloneOrRedactedLabelIsNotAnIdentity() {
+        val bare = RefFingerprint("p", null, "TextView", null, null)
+        assertNull(bare.findUnique(listOf(bare to 1)))
+        val masked = RefFingerprint("p", "id/pwd", "EditText", SensitiveScreenGuard.REDACTED_PLACEHOLDER, null)
+        assertNull(masked.findUnique(listOf(masked to 1)))
+        val ok = RefFingerprint("p", "id/a", "TextView", null, null)
+        assertNotNull(ok.findUnique(listOf(ok to 1, bare to 2)))
+    }
+
+    @Test
+    fun coordinateFallbackIsRefusedOverOwnOverlayAndStaleRefIsReported() = runBlocking {
+        val button = FakeNode("Go", "id/go")
+        val service = FakeService(FakeNode("root", kids = mutableListOf(button)))
+        val x = UiTreeExtractor()
+        val overlay = listOf(BoundsDto(40, 40, 60, 60))
+        val executor = ActionExecutor(
+            treeExtractor = x,
+            windowVerdictsProvider = { allow },
+            tapGuard = { px, py, _ ->
+                if (SensitiveScreenGuard.hitsOverlay(listOf(px to py), overlay)) SensitiveScreenGuard.RULE_SELF_WINDOW else null
+            },
+            reboundTargetGuard = { _, _, _ -> null },
+        )
+        val r = executor.execute(service, ActionRequest("click_node", query = NodeQuery(text = "Go")))
+        assertFalse(r.ok)
+        assertEquals(SensitiveScreenGuard.RULE_SELF_WINDOW, r.blockedRuleId)
+        assertFalse(r.usedFallbackTap)
+        assertEquals(1, button.clicks)
+
+        val snap = x.dumpTree(service, windowVerdicts = allow).snapshotId
+        button.alive = false
+        val stale = executor.execute(service, ActionRequest("click_node", query = NodeQuery(ref = "@1", snapshotId = snap)))
+        assertEquals("STALE_REF", stale.errorCode)
+        assertFalse(stale.refRefreshed)
+    }
+
+    @Test
+    fun axProofRequiresRealStateChange() {
+        assertTrue(AxProof.forSetText("你好", "你好", isSensitive = false, isShowingHint = false).verified)
+        assertFalse(AxProof.forSetText("你好", "你好", isSensitive = true, isShowingHint = false).verified)
+        assertFalse(AxProof.forSetText("abc", "ab", isSensitive = false, isShowingHint = false).verified)
+        assertTrue(AxProof.forSetText("", "Search", isSensitive = false, isShowingHint = true).verified)
+        val off = AxProof.ToggleState(checkable = true, checked = false, selected = false)
+        assertTrue(AxProof.forClick(off, off.copy(checked = true))!!.verified)
+        assertTrue(AxProof.forClick(off, off.copy(selected = true))!!.verified)
+        assertNull(AxProof.forClick(off, off))
+        assertNull(AxProof.forClick(off.copy(checkable = false), off.copy(checkable = false, checked = true)))
+    }
+}

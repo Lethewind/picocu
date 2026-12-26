@@ -1,0 +1,10 @@
+dependencyResolutionManagement {
+    repositories {
+        google {
+            content { includeGroupByRegex "androidx[.].*|com[.]android.*|com[.]google.*" }
+        }
+        mavenCentral()
+    }
+}
+rootProject.name = 'PicoCU'
+include ':app'

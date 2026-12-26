@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!--
+        Controlled cleartext traffic for targetSdk 35+ LAN bridges (e.g. pico-copilot-bridge).
+        Android's network-security-config cannot enumerate dynamic user-configured RFC1918 LAN IPs.
+        All outbound Copilot HTTP connections are strictly gated by BackendUrlPolicy:
+        - Public hosts MUST use HTTPS.
+        - Cleartext HTTP is permitted ONLY for loopback / RFC1918 addresses with explicit opt-in
+          (allowPlaintextLan = true), and outbound sockets are pinned to the validated IP address.
+    -->
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

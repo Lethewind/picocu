@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""pico-qa: Spatial UI Audit, Semantic Record/Replay & Offline Visual Report CLI for PicoCU.
+
+Pure Python standard library (zero external dependencies). Supports optional Bearer Token
+authentication via ``--token-file``, ``PICOCU_TOKEN``, or ``PICOCU_TOKEN_FILE`` without ever
+exposing tokens in stdout, stderr, run reports, or HTML output.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+# Ensure repository root is importable when executed as ./bin/pico-qa
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from qa.auditor import AuditConfig
+from qa.client import PicoClient, PicoQAError, load_token
+from qa.recorder import FlowRecorder
+from qa.replayer import FlowReplayer
+from qa.reporter import enrich_report, generate_html_report
+
+
+def _resolve_token(args: argparse.Namespace) -> Optional[str]:
+    token_file = getattr(args, "token_file", None)
+    return load_token(token_file=token_file, env_var="PICOCU_TOKEN", file_env_var="PICOCU_TOKEN_FILE")
+
+
+def _write_json(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _build_audit_config(args: argparse.Namespace) -> AuditConfig:
+    density = getattr(args, "density", None)
+    min_touch_dp = getattr(args, "min_touch_dp", None)
+    try:
+        return AuditConfig(
+            density=float(density) if density is not None else 2.0,
+            min_touch_dp=float(min_touch_dp) if min_touch_dp is not None else 44.0,
+            clip_tolerance_px=int(getattr(args, "clip_tolerance", 4)),
+            overlap_ratio_threshold=float(getattr(args, "overlap_threshold", 0.60)),
+            pkg_filter=getattr(args, "pkg", None),
+        )
+    except ValueError as exc:
+        raise PicoQAError(str(exc)) from None
+
+
+def _has_baseline_diff(baseline_summary: Optional[Dict[str, Any]]) -> bool:
+    if not isinstance(baseline_summary, dict) or not baseline_summary.get("enabled"):
+        return False
+    changed = int(baseline_summary.get("changed", 0))
+    size_changed = int(baseline_summary.get("size_changed", 0))
+    return (changed + size_changed) > 0
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    token = _resolve_token(args)
+    client = PicoClient(base_url=args.url, token=token, timeout=args.timeout)
+    cfg = _build_audit_config(args)
+    replayer = FlowReplayer(
+        client=client,
+        audit_config=cfg,
+        artifacts_dir=args.artifacts_dir,
+        override_density=args.density is not None,
+        override_min_touch_dp=args.min_touch_dp is not None,
+    )
+
+    scene_name = args.scene or (args.pkg or "current-screen")
+    report = replayer.run_single_audit(
+        scene_name=scene_name,
+        pkg=args.pkg,
+        window_id=args.window,
+        all_windows=args.all_windows,
+        screenshot_mode=args.mode,
+        screenshot_format=args.format,
+        max_width=args.max_width,
+        display_id=args.display_id,
+    )
+
+    allowed_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
+    enriched = enrich_report(report, baseline_dir=args.baseline, allowed_dir=allowed_dir) if args.baseline else report
+    baseline_summary = enriched.get("baselineSummary")
+
+    if args.json_out:
+        _write_json(Path(args.json_out), report)
+
+    html_out_path: Optional[str] = None
+    if args.out:
+        generate_html_report(
+            report=report,
+            output_path=args.out,
+            baseline_dir=args.baseline,
+            title=args.title,
+            allowed_dir=allowed_dir,
+        )
+        html_out_path = str(Path(args.out).resolve())
+
+    # Print clean summary (no base64 blobs, no tokens)
+    scenes = report.get("scenes") or []
+    findings = []
+    if scenes:
+        findings = ((scenes[0].get("audit") or {}).get("findings")) or []
+    cli_out: Dict[str, Any] = {
+        "ok": (report.get("summary") or {}).get("failedSteps", 0) == 0,
+        "runId": report.get("runId"),
+        "targetUrl": report.get("targetUrl"),
+        "summary": report.get("summary"),
+        "baselineSummary": baseline_summary,
+        "htmlReport": html_out_path,
+        "jsonReport": str(Path(args.json_out).resolve()) if args.json_out else None,
+        "findings": findings,
+    }
+    print(json.dumps(cli_out, ensure_ascii=False, indent=2))
+
+    summary = report.get("summary") or {}
+    if summary.get("failedSteps", 0) > 0:
+        return 1
+    if args.fail_on_p1 and summary.get("p1Findings", 0) > 0:
+        return 1
+    if args.fail_on_diff and _has_baseline_diff(baseline_summary):
+        return 1
+    return 0
+
+
+def cmd_record(args: argparse.Namespace) -> int:
+    token = _resolve_token(args)
+    client = PicoClient(base_url=args.url, token=token, timeout=args.timeout)
+    recorder = FlowRecorder(client=client)
+    flow = recorder.record(
+        duration_sec=args.duration,
+        poll_interval_sec=args.poll_interval,
+        pkg=args.pkg,
+        name=args.name,
+        description=args.description,
+        include_window_waits=not args.no_window_waits,
+        include_window_title=bool(args.include_window_title),
+        append_final_snapshot=not args.no_final_snapshot,
+        density=float(args.density),
+        min_touch_dp=float(args.min_touch_dp),
+        timeout_ms=int(args.default_timeout_ms),
+        redact_inputs=not args.include_text,
+    )
+    out_path = Path(args.out)
+    _write_json(out_path, flow)
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "output": str(out_path.resolve()),
+                "schema_version": flow.get("schema_version"),
+                "name": flow.get("name"),
+                "stepCount": len(flow.get("steps") or []),
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    return 0
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    flow_path = Path(args.flow)
+    if not flow_path.is_file():
+        raise PicoQAError(f"Flow file not found: {flow_path}")
+    try:
+        flow = json.loads(flow_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PicoQAError(f"Failed to parse flow JSON '{flow_path}': {exc}") from None
+
+    token = _resolve_token(args)
+    client = PicoClient(base_url=args.url, token=token, timeout=args.timeout)
+    cfg = _build_audit_config(args)
+    replayer = FlowReplayer(
+        client=client,
+        audit_config=cfg,
+        artifacts_dir=args.artifacts_dir,
+        fail_fast=args.fail_fast,
+        override_density=args.density is not None,
+        override_min_touch_dp=args.min_touch_dp is not None,
+        redact_inputs=not args.no_redact_inputs,
+    )
+    report = replayer.run_flow(flow)
+
+    allowed_dir = Path(args.artifacts_dir).resolve() if args.artifacts_dir else None
+    enriched = enrich_report(report, baseline_dir=args.baseline, allowed_dir=allowed_dir) if args.baseline else report
+    baseline_summary = enriched.get("baselineSummary")
+
+    report_json_path: Optional[str] = None
+    if args.report_json:
+        jp = Path(args.report_json)
+        _write_json(jp, report)
+        report_json_path = str(jp.resolve())
+
+    html_out_path: Optional[str] = None
+    if args.out:
+        generate_html_report(
+            report=report,
+            output_path=args.out,
+            baseline_dir=args.baseline,
+            title=args.title,
+            allowed_dir=allowed_dir,
+        )
+        html_out_path = str(Path(args.out).resolve())
+
+    cli_out: Dict[str, Any] = {
+        "ok": (report.get("summary") or {}).get("failedSteps", 0) == 0,
+        "runId": report.get("runId"),
+        "flowName": report.get("flowName"),
+        "targetUrl": report.get("targetUrl"),
+        "durationMs": report.get("durationMs"),
+        "summary": report.get("summary"),
+        "baselineSummary": baseline_summary,
+        "reportJson": report_json_path,
+        "htmlReport": html_out_path,
+    }
+    print(json.dumps(cli_out, ensure_ascii=False, indent=2))
+
+    summary = report.get("summary") or {}
+    if summary.get("failedSteps", 0) > 0:
+        return 1
+    if args.fail_on_p1 and summary.get("p1Findings", 0) > 0:
+        return 1
+    if args.fail_on_diff and _has_baseline_diff(baseline_summary):
+        return 1
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    in_path = Path(args.run_report)
+    if not in_path.is_file():
+        raise PicoQAError(f"Run report JSON not found: {in_path}")
+    try:
+        report = json.loads(in_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        raise PicoQAError(f"Failed to parse run report JSON '{in_path}': {exc}") from None
+
+    report_dir = in_path.resolve().parent
+    enriched = enrich_report(report, baseline_dir=args.baseline, allowed_dir=report_dir)
+    baseline_summary = enriched.get("baselineSummary")
+
+    generate_html_report(
+        report=report,
+        output_path=args.out,
+        baseline_dir=args.baseline,
+        title=args.title,
+        allowed_dir=report_dir,
+    )
+    print(
+        json.dumps(
+            {
+                "ok": True,
+                "input": str(in_path.resolve()),
+                "output": str(Path(args.out).resolve()),
+                "baseline": str(Path(args.baseline).resolve()) if args.baseline else None,
+                "summary": report.get("summary"),
+                "baselineSummary": baseline_summary,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    )
+    if args.fail_on_diff and _has_baseline_diff(baseline_summary):
+        return 1
+    return 0
+
+
+def _add_common_auth_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument(
+        "--token-file",
+        default=argparse.SUPPRESS,
+        help="Path to file containing Bearer token (overrides PICOCU_TOKEN / PICOCU_TOKEN_FILE)",
+    )
+    p.add_argument(
+        "--timeout",
+        type=float,
+        default=30.0,
+        help="HTTP request timeout in seconds (default: 30)",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pico-qa",
+        description="PicoCU Spatial UI Audit, Semantic Record/Replay & Offline HTML Visual Reporter",
+    )
+    parser.add_argument(
+        "--token-file",
+        default=None,
+        help="Path to file containing Bearer token (overrides PICOCU_TOKEN / PICOCU_TOKEN_FILE)",
+    )
+
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    # 1. audit
+    p_audit = sub.add_parser("audit", help="Capture current window, run spatial layout audit & emit HTML report")
+    p_audit.add_argument("--url", required=True, help="PicoCU bridge base URL (e.g. http://127.0.0.1:18765)")
+    p_audit.add_argument("--pkg", help="Optional target package name filter")
+    p_audit.add_argument("--window", type=int, help="Optional target window ID")
+    p_audit.add_argument("--display-id", type=int, default=None, help="Optional target display ID (default: 0)")
+    p_audit.add_argument("--all-windows", action="store_true", help="Audit all interactive windows")
+    p_audit.add_argument("--scene", help="Scene name for the report (default: pkg or current-screen)")
+    p_audit.add_argument("--mode", choices=["auto", "window", "display"], default="auto")
+    p_audit.add_argument("--format", choices=["png", "jpeg", "webp"], default="png")
+    p_audit.add_argument("--max-width", type=int, help="Optional screenshot max width")
+    p_audit.add_argument("--density", type=float, default=None, help="Display density scale (default: 2.0)")
+    p_audit.add_argument("--min-touch-dp", type=float, default=None, help="Minimum touch/ray target size in dp (default: 44)")
+    p_audit.add_argument("--clip-tolerance", type=int, default=4, help="Window clipping tolerance in px (default: 4)")
+    p_audit.add_argument("--overlap-threshold", type=float, default=0.60, help="Clickable overlap ratio threshold (default: 0.60)")
+    p_audit.add_argument("--baseline", help="Optional baseline screenshot directory for visual diff")
+    p_audit.add_argument("--out", help="Output offline HTML report path (e.g. report.html)")
+    p_audit.add_argument("--json-out", help="Optional path to save structured run_report.json")
+    p_audit.add_argument("--artifacts-dir", help="Optional directory to save captured screenshot files")
+    p_audit.add_argument("--title", help="Optional custom HTML report title")
+    p_audit.add_argument("--fail-on-p1", action="store_true", help="Exit with code 1 if any P1 layout defect is detected")
+    p_audit.add_argument("--fail-on-diff", action="store_true", help="Exit with code 1 if baseline visual diff detects changes")
+    _add_common_auth_args(p_audit)
+
+    # 2. record
+    p_rec = sub.add_parser("record", help="Record /v1/events + /v1/tree into a semantic JSON v1 flow")
+    p_rec.add_argument("--url", required=True, help="PicoCU bridge base URL")
+    p_rec.add_argument("--out", required=True, help="Output flow JSON file path")
+    p_rec.add_argument("--duration", type=float, default=30.0, help="Recording duration in seconds (default: 30)")
+    p_rec.add_argument("--poll-interval", type=float, default=0.4, help="Event poll interval in seconds (default: 0.4)")
+    p_rec.add_argument("--pkg", help="Filter recorded events by package name")
+    p_rec.add_argument("--name", default="recorded-flow", help="Flow name")
+    p_rec.add_argument("--description", help="Optional flow description")
+    p_rec.add_argument("--density", type=float, default=2.0, help="Default density recorded in flow defaults")
+    p_rec.add_argument("--min-touch-dp", type=float, default=44.0, help="Default min_touch_dp recorded in flow defaults")
+    p_rec.add_argument("--default-timeout-ms", type=int, default=5000, help="Default timeout_ms recorded in flow defaults")
+    p_rec.add_argument("--no-window-waits", action="store_true", help="Do not emit wait steps on window changes")
+    p_rec.add_argument("--include-window-title", action="store_true", help="Include window title 'contains' in window wait selectors")
+    p_rec.add_argument("--no-final-snapshot", action="store_true", help="Do not append a final layout audit snapshot step")
+    p_rec.add_argument("--include-text", action="store_true", help="Record non-password input text verbatim (passwords are always redacted)")
+    _add_common_auth_args(p_rec)
+
+    # 3. replay
+    p_rep = sub.add_parser("replay", help="Replay a semantic JSON flow, audit snapshots, and emit report")
+    p_rep.add_argument("flow", help="Path to flow JSON file")
+    p_rep.add_argument("--url", required=True, help="PicoCU bridge base URL")
+    p_rep.add_argument("--baseline", help="Optional baseline screenshot directory for visual diff")
+    p_rep.add_argument("--out", help="Output offline HTML report path (e.g. report.html)")
+    p_rep.add_argument("--report-json", help="Optional path to save run_report.json")
+    p_rep.add_argument("--artifacts-dir", help="Optional directory to save captured screenshot files")
+    p_rep.add_argument("--pkg", help="Optional package filter override for layout audits")
+    p_rep.add_argument("--density", type=float, default=None, help="Override density from flow defaults")
+    p_rep.add_argument("--min-touch-dp", type=float, default=None, help="Override min_touch_dp from flow defaults")
+    p_rep.add_argument("--clip-tolerance", type=int, default=4, help="Window clipping tolerance in px (default: 4)")
+    p_rep.add_argument("--overlap-threshold", type=float, default=0.60, help="Clickable overlap ratio threshold (default: 0.60)")
+    p_rep.add_argument("--fail-fast", action="store_true", help="Stop executing remaining steps after a non-optional failure")
+    p_rep.add_argument("--fail-on-p1", action="store_true", help="Exit with code 1 if any P1 layout defect is detected")
+    p_rep.add_argument("--fail-on-diff", action="store_true", help="Exit with code 1 if baseline visual diff detects changes")
+    p_rep.add_argument("--no-redact-inputs", action="store_true", help="Keep non-password typed text in run reports (passwords are always redacted)")
+    p_rep.add_argument("--title", help="Optional custom HTML report title")
+    _add_common_auth_args(p_rep)
+
+    # 4. report
+    p_html = sub.add_parser("report", help="Render an offline interactive HTML visual report from run_report.json")
+    p_html.add_argument("run_report", help="Path to run_report.json")
+    p_html.add_argument("--out", required=True, help="Output offline HTML report path")
+    p_html.add_argument("--baseline", help="Optional baseline screenshot directory for visual diff")
+    p_html.add_argument("--title", help="Optional custom HTML report title")
+    p_html.add_argument("--fail-on-diff", action="store_true", help="Exit with code 1 if baseline visual diff detects changes")
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.cmd == "audit":
+            return cmd_audit(args)
+        if args.cmd == "record":
+            return cmd_record(args)
+        if args.cmd == "replay":
+            return cmd_replay(args)
+        if args.cmd == "report":
+            return cmd_report(args)
+        raise PicoQAError(f"Unknown subcommand: {args.cmd}")
+    except PicoQAError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print(json.dumps({"ok": False, "error": "Interrupted"}, ensure_ascii=False), file=sys.stderr)
+        return 130
+    except Exception as exc:
+        # Never leak raw stack traces or credentials to stderr
+        print(json.dumps({"ok": False, "error": f"Unexpected error: {type(exc).__name__}"}, ensure_ascii=False), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

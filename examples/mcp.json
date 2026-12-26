@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "picocu": {
+      "command": "python3",
+      "args": ["/path/to/picocu/mcp/picocu_mcp.py"],
+      "env": {
+        "PICOCU_URL": "http://192.0.2.10:18768",
+        "PICOCU_TOKEN_FILE": "/path/to/picocu.token"
+      }
+    }
+  }
+}

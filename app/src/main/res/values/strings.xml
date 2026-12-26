@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PicoCU</string>
+    <string name="service_label">PicoCU 空间测试助手</string>
+    <string name="service_description">用于本地 ADB 回环及局域网鉴权（RFC1918 + Bearer Token）自动化 UI 巡检、多窗口树导出、手势注入、窗口截屏与白名单内无线装包调试。</string>
+    <string name="console_title">PicoCU 空间控制台</string>
+    <string name="companion_window_label">PicoCU 随行助手</string>
+    <string name="copilot_unconfigured_notice">随行助手未配置后端，请在控制台配置</string>
+</resources>
