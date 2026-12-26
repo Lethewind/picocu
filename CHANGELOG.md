@@ -4,7 +4,7 @@ All notable changes to **PicoCU** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-04-01
+## [0.5.0] - 2026-12-26
 
 First public open-source release of **PicoCU** (`Lethewind/picocu`), bringing together the Spatial App Automated QA Framework, Zero-Dependency MCP Server for AI Agents, and Zero-ADB Wireless Bridge & Spatial Console.
 
