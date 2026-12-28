@@ -340,6 +340,7 @@ class WebhookBackend(
      */
     override suspend fun resetRemoteSession(sessionId: String?, clearAll: Boolean): Boolean =
         withContext(Dispatchers.IO) {
+            val payloadBytes = CopilotHttpSupport.sessionResetBody(sessionId, clearAll) ?: return@withContext false
             val resetUrl = resolveOriginSubPath(config.baseUrl, "/session/reset")
             val endpoint = when (val verdict = urlPolicy.validate(resetUrl, allowPlaintextLan = config.allowPlaintextLan)) {
                 is UrlPolicyResult.Allowed -> verdict.endpoint
@@ -350,10 +351,6 @@ class WebhookBackend(
                 is SecretResolution.Resolved -> secRes.secret
                 is SecretResolution.Failed -> return@withContext false
             }
-            val payloadBytes = buildJsonObject {
-                sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("sessionId", it) }
-                if (clearAll || sessionId.isNullOrBlank()) put("all", true)
-            }.toString().toByteArray(StandardCharsets.UTF_8)
             val timestampSec = (nowMs() / 1000L).toString()
             val headers = buildMap {
                 put("Content-Type", "application/json; charset=utf-8")

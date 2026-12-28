@@ -74,6 +74,39 @@ sealed interface ActionGuardResolution {
     data class Reject(val status: Int, val errorCode: String, val message: String) : ActionGuardResolution
 }
 
+internal fun screenshotErrorResponse(json: Json, outcome: ScreenshotOutcome.Error): HttpResponse {
+    val (status, body) = when (outcome) {
+        is ScreenshotOutcome.InvalidRequest -> 400 to ErrorResponse(
+            error = outcome.error, code = 400, errorCode = outcome.errorCode, retryable = false,
+        )
+        is ScreenshotOutcome.SensitiveBlocked -> 403 to ErrorResponse(
+            // Guard details can include sensitive window facts. Only expose the fixed platform diagnostic.
+            error = when {
+                outcome.screenshotCode == ScreenshotCapture.ERROR_SECURE_WINDOW -> outcome.error
+                outcome.ruleId == SensitiveScreenGuard.RULE_WINDOW_UNKNOWN ->
+                    "Cannot verify screenshot target. Run pico-cu windows and check --window or --display."
+                else -> "Blocked by SensitiveScreenGuard (rule=${outcome.ruleId})"
+            },
+            code = 403, errorCode = "SENSITIVE_SCREEN_BLOCKED", ruleId = outcome.ruleId,
+            retryable = false, screenshotCode = outcome.screenshotCode,
+        )
+        is ScreenshotOutcome.Failure -> {
+            val status = when (outcome.issue) {
+                ScreenshotIssue.INTERVAL_TIME_SHORT -> 429
+                ScreenshotIssue.NO_ACCESSIBILITY_ACCESS, ScreenshotIssue.SECURITY_EXCEPTION -> 403
+                ScreenshotIssue.TIMEOUT -> 504
+                ScreenshotIssue.INVALID_WINDOW, ScreenshotIssue.INVALID_DISPLAY,
+                ScreenshotIssue.WINDOW_REQUIRED, ScreenshotIssue.UNSUPPORTED_API -> 400
+                else -> 500
+            }
+            status to ErrorResponse(
+                error = outcome.error, code = outcome.code, errorCode = outcome.errorCode, retryable = outcome.retryable,
+            )
+        }
+    }
+    return HttpResponse.json(status, json.encodeToString(body))
+}
+
 /**
  * Pure-Kotlin resolver mapping an [ActionRequest] to a [GuardRequest].
  * Enforces P1-ref-window:
@@ -89,12 +122,9 @@ object ActionGuardResolver {
         val type = actionReq.type.lowercase()
         return when (type) {
             "global" -> {
-                val name = (actionReq.globalAction ?: actionReq.text ?: "").lowercase()
-                val op = when (name) {
-                    "back", "home" -> GuardOperation.GLOBAL_BACK_HOME
-                    "take_screenshot" -> GuardOperation.SCREENSHOT_DISPLAY
-                    else -> GuardOperation.GLOBAL_OTHER
-                }
+                val op = GlobalAction.resolve(actionReq)?.guard ?: return ActionGuardResolution.Reject(
+                    400, "UNSUPPORTED_GLOBAL_ACTION", "Unsupported global action. Raw hardware keycodes require ADB.",
+                )
                 ActionGuardResolution.Valid(
                     GuardRequest(
                         operation = op,
@@ -631,6 +661,8 @@ class PicoAccessibilityService : AccessibilityService() {
     private var lanServer: LocalHttpServer? = null
     private var discoveryServer: LanDiscoveryServer? = null
     private var startedAtMs: Long = 0L
+    @Volatile
+    private var bindingId = 0
 
     val isLanRunning: Boolean
         get() = lanServer?.isRunning == true
@@ -643,6 +675,7 @@ class PicoAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
+        bindingId = lifecycleTracker.onServiceConnected()
         startedAtMs = System.currentTimeMillis()
         LocalHttpServer.cleanUploadTempDir(cacheDir)
         lanAuthManager = LanAuthManager.fromContext(this)
@@ -867,10 +900,12 @@ class PicoAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        lifecycleTracker.onInterrupt(bindingId)
         Log.w(TAG, "PicoAccessibilityService interrupted")
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        lifecycleTracker.onUnbind(bindingId)
         cancelActiveCopilotRun(emergencyStop = false)
         if (::overlayController.isInitialized) {
             overlayController.stop()
@@ -879,6 +914,7 @@ class PicoAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        lifecycleTracker.onDestroy(bindingId)
         cancelActiveCopilotRun(emergencyStop = false)
         if (::emergencyStopManager.isInitialized) {
             emergencyStopManager.removeListener(copilotStopListener)
@@ -951,13 +987,25 @@ class PicoAccessibilityService : AccessibilityService() {
         )
     }
 
-    fun getHealth(): HealthResponse {
+    private fun readHealthWindows(): Pair<Int, WindowSnapshot?> {
         val rawWins = treeExtractor.getWindows(this)
-        val rawActive = treeExtractor.selectTargetWindow(this)
         val device = collectDeviceFacts()
+        val rawActive = TargetWindowSelector.selectTargetWindow(rawWins, ownPackage = device.ownPackage)
         val verdicts = sensitiveScreenGuard.evaluateWindowsForRead(collectWindowFacts(), device)
         val visibleWins = TreeSanitizer.sanitizeWindows(rawWins, verdicts, device.ownPackage)
         val sanitizedActive = TreeSanitizer.sanitizeActiveWindow(rawActive, verdicts, device)
+        return visibleWins.size to sanitizedActive
+    }
+
+    fun getHealth(): HealthResponse {
+        val binding = bindingId
+        val windows = try {
+            if (lifecycleTracker.isBound(binding)) readHealthWindows() else null
+        } catch (_: RuntimeException) {
+            // A failing framework query must still leave /v1/health available for diagnosis.
+            null
+        }
+        val lifecycle = lifecycleTracker.recordWindows(binding, windows?.first)
         val lanEnabled = if (::lanAuthManager.isInitialized) lanAuthManager.isLanEnabled() else LanAuthManager.DEFAULT_LAN_ENABLED
         val safetySnap = if (::emergencyStopManager.isInitialized) {
             emergencyStopManager.snapshot()
@@ -965,19 +1013,18 @@ class PicoAccessibilityService : AccessibilityService() {
             SafetySnapshot(ControlState.IDLE, false, 0L)
         }
         return HealthResponse(
-            ok = true,
             version = BuildConfig.VERSION_NAME,
             versionCode = BuildConfig.VERSION_CODE,
             sdkInt = Build.VERSION.SDK_INT,
-            serviceConnected = true,
+            serviceLifecycle = lifecycle,
             listenAddress = "127.0.0.1:${LocalHttpServer.DEFAULT_PORT}",
             lanEnabled = lanEnabled && isLanRunning,
             lanPort = LanAuthManager.LAN_PORT,
             discoveryPort = LanAuthManager.DISCOVERY_PORT,
             canRequestPackageInstalls = canRequestPackageInstalls(),
             uptimeMs = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L),
-            windowCount = visibleWins.size,
-            activeWindow = sanitizedActive,
+            windowCount = if (lifecycle.bindingAbnormal) 0 else windows?.first ?: 0,
+            activeWindow = windows?.second?.takeUnless { lifecycle.bindingAbnormal },
             canTakeWindowScreenshot = Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE,
             canTakeDisplayScreenshot = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R,
             canPerformGestures = true,
@@ -1756,7 +1803,7 @@ class PicoAccessibilityService : AccessibilityService() {
                     port = LanAuthManager.LAN_PORT,
                     model = Build.MODEL ?: "Android",
                     sdkInt = Build.VERSION.SDK_INT,
-                    serviceConnected = true,
+                    serviceConnected = lifecycleTracker.isBound(bindingId),
                 )
             }
             try {
@@ -1996,6 +2043,7 @@ class PicoAccessibilityService : AccessibilityService() {
                             verdicts,
                             device,
                         )
+                        lifecycleTracker.recordWindows(bindingId, wins.size)
                         WindowsResponse(
                             ok = true,
                             count = wins.size,
@@ -2058,35 +2106,45 @@ class PicoAccessibilityService : AccessibilityService() {
             req.method == "GET" && req.path == "/v1/screenshot" -> {
                 val rawMode = req.query["mode"]
                 val mode = ScreenshotCapture.normalizeAndValidateMode(rawMode)
-                    ?: return HttpResponse.json(
-                        400,
-                        json.encodeToString(
-                            ErrorResponse(
-                                error = "Unsupported screenshot mode '$rawMode'; expected one of: ${ScreenshotCapture.ALLOWED_MODES.sorted().joinToString(", ")}",
-                                code = 400,
-                                errorCode = "INVALID_SCREENSHOT_MODE",
-                                retryable = false,
-                            ),
+                    ?: return screenshotErrorResponse(
+                        json,
+                        ScreenshotOutcome.InvalidRequest(
+                            "Unsupported screenshot mode. Choose from ${ScreenshotCapture.ALLOWED_MODES.sorted().joinToString(", ")}.",
                         ),
                     )
-                val requestedWindowId = req.query["windowId"]?.toIntOrNull()
+                val requestedWindowId = req.query["windowId"]?.let {
+                    it.toIntOrNull() ?: return screenshotErrorResponse(
+                        json, ScreenshotOutcome.InvalidRequest("windowId must be an integer", "INVALID_WINDOW_ID"),
+                    )
+                }
                 val pkg = req.query["pkg"]?.takeIf { it.isNotBlank() }
-                val displayId = req.query["displayId"]?.toIntOrNull() ?: Display.DEFAULT_DISPLAY
+                val displayId = req.query["displayId"]?.let {
+                    it.toIntOrNull() ?: return screenshotErrorResponse(
+                        json, ScreenshotOutcome.InvalidRequest("displayId must be an integer", "INVALID_DISPLAY_ID"),
+                    )
+                } ?: Display.DEFAULT_DISPLAY
                 val format = req.query["format"]?.lowercase() ?: "png"
                 val quality = req.query["quality"]?.toIntOrNull() ?: 85
                 val maxWidth = req.query["maxWidth"]?.toIntOrNull()
                 val refinement = when (val parsed = ScreenshotCapture.parseRefinement(req.query, screenDiffTracker)) {
                     is ScreenshotCapture.RefinementParse.Ok -> parsed.refinement
-                    is ScreenshotCapture.RefinementParse.Invalid -> return HttpResponse.json(
-                        400,
-                        json.encodeToString(
-                            ErrorResponse(error = parsed.error, code = 400, errorCode = parsed.errorCode, retryable = false),
-                        ),
+                    is ScreenshotCapture.RefinementParse.Invalid -> return screenshotErrorResponse(
+                        json, ScreenshotOutcome.InvalidRequest(parsed.error, parsed.errorCode),
                     )
                 }
 
-                val resolvedWindowId = requestedWindowId
-                    ?: treeExtractor.selectTargetWindow(this, windowId = null, pkg = pkg)?.id
+                val resolvedWindowId = try {
+                    when {
+                        mode == "display" -> null
+                        requestedWindowId != null -> requestedWindowId
+                        else -> treeExtractor.selectTargetWindow(this, pkg = pkg)?.id
+                    }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    val failure = screenshotCapture.failure("window", RawCaptureResult.Err(ScreenshotIssue.WINDOW_LOOKUP_FAILED, e))
+                    return screenshotErrorResponse(json, failure)
+                }
                 val guardOp = ScreenshotCapture.resolveInitialGuardOperation(
                     validatedMode = mode,
                     sdkInt = Build.VERSION.SDK_INT,
@@ -2148,7 +2206,9 @@ class PicoAccessibilityService : AccessibilityService() {
                     }
                 ) {
                     is GateResult.Stopped -> emergencyStoppedResponse(gate.epoch, gate.reason)
-                    is GateResult.Denied -> sensitiveBlockedResponse(gate.ruleId)
+                    is GateResult.Denied -> screenshotErrorResponse(
+                        json, ScreenshotOutcome.SensitiveBlocked(gate.ruleId, gate.reason),
+                    )
                     is GateResult.Done -> when (val outcome = gate.value) {
                         // Reached only after the gate's own post-capture re-check, so the frame may now be cached
                         is ScreenshotOutcome.Success -> {
@@ -2158,7 +2218,11 @@ class PicoAccessibilityService : AccessibilityService() {
                                 return HttpResponse.json(
                                     200,
                                     json.encodeToString(ScreenshotUnchangedResponse(width = p.width, height = p.height)),
-                                    mapOf("X-PicoCU-Diff-Mode" to ScreenshotCapture.DIFF_MODE_UNCHANGED),
+                                    buildMap {
+                                        put("X-PicoCU-Mode", p.modeUsed)
+                                        put("X-PicoCU-Diff-Mode", ScreenshotCapture.DIFF_MODE_UNCHANGED)
+                                        p.fallbackNote?.let { put("X-PicoCU-Fallback", it) }
+                                    },
                                 )
                             }
                             val headers = buildMap {
@@ -2178,27 +2242,13 @@ class PicoAccessibilityService : AccessibilityService() {
                             }
                             HttpResponse.binary(200, p.contentType, p.bytes, headers)
                         }
-                        is ScreenshotOutcome.InvalidRequest -> {
-                            HttpResponse.json(
-                                400,
-                                json.encodeToString(
-                                    ErrorResponse(
-                                        error = outcome.error,
-                                        code = 400,
-                                        errorCode = outcome.errorCode,
-                                        retryable = false,
-                                    ),
-                                ),
-                            )
-                        }
-                        is ScreenshotOutcome.SensitiveBlocked -> {
-                            if (outcome.ruleId == SensitiveScreenGuard.RULE_FLAG_SECURE && resolvedWindowId != null) {
+                        is ScreenshotOutcome.Error -> {
+                            if (outcome is ScreenshotOutcome.SensitiveBlocked &&
+                                outcome.ruleId == SensitiveScreenGuard.RULE_FLAG_SECURE && resolvedWindowId != null
+                            ) {
                                 sensitiveScreenGuard.markWindowFlagSecure(resolvedWindowId)
                             }
-                            sensitiveBlockedResponse(outcome.ruleId)
-                        }
-                        is ScreenshotOutcome.Failure -> {
-                            HttpResponse.json(500, json.encodeToString(ErrorResponse(error = outcome.error, code = outcome.code)))
+                            screenshotErrorResponse(json, outcome)
                         }
                     }
                 }
@@ -2554,7 +2604,7 @@ class PicoAccessibilityService : AccessibilityService() {
                 deviceProvider = { collectDeviceFacts() },
             ) {
                 val verdicts = sensitiveScreenGuard.evaluateWindowsForRead(collectWindowFacts(), collectDeviceFacts())
-                treeExtractor.findNode(this, req.query, windowVerdicts = verdicts)
+                treeExtractor.findNode(this, req.query, windowVerdicts = verdicts, visibleOnly = req.visibleOnly)
             }
 
             when (pollResult) {
@@ -2569,7 +2619,7 @@ class PicoAccessibilityService : AccessibilityService() {
                             ok = true,
                             matched = true,
                             elapsedMs = System.currentTimeMillis() - start,
-                            node = found?.dto,
+                            node = if (req.visibleOnly) found?.dto else null,
                             detail = if (req.gone) "target disappeared" else "target appeared$refTag",
                         )
                         return HttpResponse.json(200, json.encodeToString(resp))
@@ -2595,6 +2645,7 @@ class PicoAccessibilityService : AccessibilityService() {
     companion object {
         private const val TAG = "PicoCU"
         private const val MAX_EVENTS = 120
+        private val lifecycleTracker = ServiceLifecycleTracker()
 
         val V030_FEATURES = listOf(
             "sensitive-screen-guard",

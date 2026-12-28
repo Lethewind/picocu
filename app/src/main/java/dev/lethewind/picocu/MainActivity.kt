@@ -542,7 +542,8 @@ class MainActivity : Activity() {
         val safety = svc.getSafetyStatus()
         val (rows, folded) = ConsolePresenter.windowRows(svc.treeExtractor.getWindows(svc), packageName)
         return base.copy(
-            serviceConnected = true,
+            serviceConnected = health.serviceConnected,
+            windowReadDegraded = health.healthStatus == "degraded",
             controlState = safety.controlState,
             emergencyStopped = safety.emergencyStopped,
             epoch = safety.epoch,

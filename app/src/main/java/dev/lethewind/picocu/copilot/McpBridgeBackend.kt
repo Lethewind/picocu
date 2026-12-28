@@ -1,5 +1,6 @@
 package dev.lethewind.picocu.copilot
 
+import dev.lethewind.picocu.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
@@ -623,7 +624,7 @@ class McpBridgeBackend(
                         "clientInfo",
                         buildJsonObject {
                             put("name", "PicoCU-Copilot")
-                            put("version", "0.5.0")
+                            put("version", BuildConfig.VERSION_NAME)
                         },
                     )
                 },
@@ -689,6 +690,7 @@ class McpBridgeBackend(
 
     override suspend fun resetRemoteSession(sessionId: String?, clearAll: Boolean): Boolean =
         withContext(Dispatchers.IO) {
+            val payloadBytes = CopilotHttpSupport.sessionResetBody(sessionId, clearAll) ?: return@withContext false
             val prevMcpSessionId = mcpSessionId
             mcpSessionId = null
             initializeAttempted = false
@@ -703,10 +705,6 @@ class McpBridgeBackend(
                 is SecretResolution.Resolved -> secRes.secret
                 is SecretResolution.Failed -> return@withContext false
             }
-            val payloadBytes = buildJsonObject {
-                sessionId?.trim()?.takeIf { it.isNotEmpty() }?.let { put("sessionId", it) }
-                if (clearAll || sessionId.isNullOrBlank()) put("all", true)
-            }.toString().toByteArray(StandardCharsets.UTF_8)
 
             val headers = buildMap {
                 put("Content-Type", "application/json; charset=utf-8")

@@ -25,7 +25,7 @@ import dev.lethewind.picocu.ui.TargetInfo
 /**
  * Compact Spatial Companion Window for PICO OS 6.4 (Android 16 / API 36).
  *
- * Empirically verified on PICO OS 6.x spatial headsets: TYPE_ACCESSIBILITY_OVERLAY (2032) is routed to
+ * Empirically verified on PICO OS: TYPE_ACCESSIBILITY_OVERLAY (2032) is routed to
  * SurfaceFlinger Offscreen Hierarchy (containerId=0) and omitted from InputDispatcher spatial hit-testing,
  * whereas an independent `singleInstance` + dedicated `taskAffinity` Activity with compact spatial
  * container dimensions receives a real `spatialContainerInfo` (containerId > 0) and floats side-by-side

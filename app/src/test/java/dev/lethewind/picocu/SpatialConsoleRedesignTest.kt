@@ -141,18 +141,18 @@ class SpatialConsoleRedesignTest {
 
     @Test
     fun privateAddressesAreRedactedFromAnyDisplayedText() {
-        for (ip in listOf("192.168.1.5", "10.0.0.8", "172.16.3.4", "172.31.255.1", "169.254.10.2", "fd12:3456::1", "fe80::1")) {
+        for (ip in listOf("192.168.0.0", "10.0.0.0", "172.16.0.0", "172.31.255.255", "169.254.0.0", "fd12:3456::1", "fe80::1")) {
             val shown = SpatialUiLogic.redactPrivateHosts("后端 ($ip) 已保存")
             assertFalse("$ip leaked", shown.contains(ip))
             assertTrue(SpatialUiLogic.containsPrivateHost("http://$ip:8080/v1"))
         }
-        for (safe in listOf("https://api.example.com/v1", "8.8.8.8", "172.32.0.1", "v0.4.1", "1480×956", "110.10.10.10")) {
+        for (safe in listOf("https://api.example.com/v1", "203.0.113.8", "172.32.0.1", "v0.4.1", "1480×956", "198.51.100.10")) {
             assertEquals(safe, SpatialUiLogic.redactPrivateHosts(safe))
             assertFalse(SpatialUiLogic.containsPrivateHost(safe))
         }
-        val (rows, _) = ConsolePresenter.windowRows(listOf(window(1, "com.browser", "http://192.168.0.1/admin")), "own")
+        val (rows, _) = ConsolePresenter.windowRows(listOf(window(1, "com.browser", "http://192.168.0.0/admin")), "own")
         assertEquals("http://内网地址/admin", rows.single().title)
-        assertEquals("内网地址:3000", CompanionPresenter.linkLabel("http://user:pw@10.1.2.3:3000/x?token=1"))
+        assertEquals("内网地址:3000", CompanionPresenter.linkLabel("http://user:pw@10.0.0.0:3000/x?token=1"))
     }
 
     @Test

@@ -249,33 +249,33 @@ class V05HardeningTest {
 
     @Test
     fun clipboardAndHistoryRedactionCoverQuotedPasswordsJsonSecretsLabelsAndForcedHttpRedaction() = runBlocking {
-        val rawText = """password="DoubleSecret1" pwd='SingleSecret2' {"password": "JsonSecret3", "api_key": "KeySecret4"}"""
-        val rawLabel = """label password="LabelSecret5" Bearer LabelBearerToken98765"""
+        val rawText = """password="DoubleDemo" pwd='SingleDemo' {"password": "JsonSecret3", "api_key": "KeySecret4"}"""
+        val rawLabel = """label password="LabelDemo" Bearer MockBearer1234"""
 
         val readResp = ClipboardSyncPolicy.sanitizeForRead(
             ClipboardEntrySnapshot(hasText = true, text = rawText, label = rawLabel, isSensitive = false),
             redactSensitive = true,
         )
         assertTrue(readResp.redacted)
-        for (secret in listOf("DoubleSecret1", "SingleSecret2", "JsonSecret3", "KeySecret4")) {
+        for (secret in listOf("DoubleDemo", "SingleDemo", "JsonSecret3", "KeySecret4")) {
             assertFalse("Must redact $secret from text", readResp.text.contains(secret))
         }
         val readLabel = readResp.label ?: ""
-        assertFalse("Must redact password from label", readLabel.contains("LabelSecret5"))
-        assertFalse("Must redact Bearer token from label", readLabel.contains("LabelBearerToken98765"))
+        assertFalse("Must redact password from label", readLabel.contains("LabelDemo"))
+        assertFalse("Must redact Bearer token from label", readLabel.contains("MockBearer1234"))
         assertTrue(readLabel.contains("[REDACTED]"))
 
         // Even when EXTRA_IS_SENSITIVE is true, label is ALSO redacted
         val sensitiveClip = ClipboardSyncPolicy.sanitizeForRead(
-            ClipboardEntrySnapshot(hasText = true, text = "999999", label = """{"token": "SensitiveLblTok"}""", isSensitive = true),
+            ClipboardEntrySnapshot(hasText = true, text = "999999", label = """{"token": "labelDemo"}""", isSensitive = true),
             redactSensitive = false,
         )
         assertEquals(ClipboardSyncPolicy.REDACTED_SENSITIVE_CLIP, sensitiveClip.text)
-        assertFalse(sensitiveClip.label!!.contains("SensitiveLblTok"))
+        assertFalse(sensitiveClip.label!!.contains("labelDemo"))
 
         // CopilotHistorySanitizer also redacts quoted & JSON passwords
         val histSanitized = CopilotHistorySanitizer.sanitize(rawText)
-        for (secret in listOf("DoubleSecret1", "SingleSecret2", "JsonSecret3", "KeySecret4")) {
+        for (secret in listOf("DoubleDemo", "SingleDemo", "JsonSecret3", "KeySecret4")) {
             assertFalse("CopilotHistorySanitizer must redact $secret", histSanitized.contains(secret))
         }
 
@@ -284,8 +284,8 @@ class V05HardeningTest {
         val gateway = object : ClipboardGateway {
             override suspend fun readPrimaryText() = ClipboardEntrySnapshot(
                 hasText = true,
-                text = """{"password": "HttpBypassAttempt99"}""",
-                label = """password='HttpLabelSecret88'""",
+                text = """{"password": "httpMock"}""",
+                label = """password='HttpDemo'""",
             )
             override suspend fun writePrimaryText(text: String, label: String, sensitive: Boolean) = true
         }
@@ -297,8 +297,8 @@ class V05HardeningTest {
         assertEquals(200, httpResp.status)
         val parsed = json.decodeFromString<ClipboardReadResponse>(httpResp.body.toString(StandardCharsets.UTF_8))
         assertTrue(parsed.redacted)
-        assertFalse(parsed.text.contains("HttpBypassAttempt99"))
-        assertFalse(parsed.label!!.contains("HttpLabelSecret88"))
+        assertFalse(parsed.text.contains("httpMock"))
+        assertFalse(parsed.label!!.contains("HttpDemo"))
     }
 
     // ---------- P2-2 & P2-3: Background read error visibility vs true empty clipboard ----------

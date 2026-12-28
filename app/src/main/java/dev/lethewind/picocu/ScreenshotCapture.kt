@@ -4,12 +4,16 @@ import android.accessibilityservice.AccessibilityService
 import android.graphics.Bitmap
 import android.os.Build
 import android.view.Display
-import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asExecutor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class ScreenshotResultPayload(
     val bytes: ByteArray,
@@ -40,14 +44,70 @@ data class ScreenshotRefinement(
 
 sealed class ScreenshotOutcome {
     data class Success(val payload: ScreenshotResultPayload) : ScreenshotOutcome()
-    data class SensitiveBlocked(val ruleId: String, val error: String) : ScreenshotOutcome()
-    data class InvalidRequest(val error: String, val errorCode: String = "INVALID_SCREENSHOT_MODE") : ScreenshotOutcome()
-    data class Failure(val error: String, val code: Int) : ScreenshotOutcome()
+    sealed class Error : ScreenshotOutcome()
+    data class SensitiveBlocked(val ruleId: String, val error: String, val screenshotCode: Int? = null) : Error()
+    data class InvalidRequest(val error: String, val errorCode: String = "INVALID_SCREENSHOT_MODE") : Error()
+    data class Failure(val error: String, val code: Int) : Error() {
+        internal val issue = ScreenshotIssue.fromCode(code)
+        val errorCode = ScreenshotCapture.errorCode(code)
+        val retryable = issue?.retryable == true
+    }
+}
+
+/** Keep Android callback codes intact. Local failures have their own negative codes. */
+internal enum class ScreenshotIssue(
+    val code: Int,
+    val reason: String,
+    val retryable: Boolean = false,
+    val allowDisplayFallback: Boolean = false,
+) {
+    INTERNAL_ERROR(
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR,
+        "Android could not capture the surface. Check the accessibility connection and target visibility.",
+        retryable = true, allowDisplayFallback = true,
+    ),
+    NO_ACCESSIBILITY_ACCESS(
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS,
+        "Android denied accessibility access. Check the PicoCU service and screenshot permission.",
+    ),
+    INTERVAL_TIME_SHORT(
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT,
+        "Android rate limit persisted after one retry. Wait before requesting another screenshot.",
+        retryable = true,
+    ),
+    INVALID_DISPLAY(
+        AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY,
+        "Display unavailable or private. Check display IDs with pico-cu windows and set --display.",
+    ),
+    INVALID_WINDOW(
+        ScreenshotCapture.ERROR_INVALID_WINDOW,
+        "The window ID is stale or invalid. Run pico-cu windows and select --window again.",
+        allowDisplayFallback = true,
+    ),
+    SECURE_WINDOW(ScreenshotCapture.ERROR_SECURE_WINDOW, "FLAG_SECURE protects this content. Capture blocked."),
+    UNSUPPORTED_API(-2, "Window capture requires Android 14 (API 34+).", allowDisplayFallback = true),
+    WINDOW_REQUIRED(-3, "No target window. Run pico-cu windows and select --window or --pkg."),
+    TIMEOUT(-4, "Screenshot timed out after 8 seconds. Check the service and retry.", retryable = true, allowDisplayFallback = true),
+    SECURITY_EXCEPTION(-5, "Android denied the screenshot request. Check accessibility and screenshot permissions."),
+    REQUEST_FAILED(-6, "The accessibility screenshot call failed. Check service status and target IDs."),
+    BITMAP_FAILED(-7, "Could not copy the hardware buffer into a software bitmap. Check the surface format and available memory."),
+    ENCODE_FAILED(-8, "Image processing or compression failed. Try --format png or a smaller --max-width."),
+    WINDOW_LOOKUP_FAILED(-9, "Could not resolve the accessibility window. Check service status and run pico-cu windows."),
+    TRANSPARENT_FRAME(
+        -10,
+        "检测到全透明空帧，PICO OS 6.4 空间合成器不支持无障碍整屏截图，请改用 --target pico shot --mode pico-xr --cleanup -o shot.jpg",
+    );
+
+    companion object {
+        fun fromCode(code: Int): ScreenshotIssue? = entries.firstOrNull { it.code == code }
+    }
 }
 
 internal sealed class RawCaptureResult {
     data class Ok(val bitmap: Bitmap) : RawCaptureResult()
-    data class Err(val code: Int) : RawCaptureResult()
+    data class Err(val code: Int, val exceptionType: String? = null) : RawCaptureResult() {
+        constructor(issue: ScreenshotIssue, cause: Throwable? = null) : this(issue.code, cause?.javaClass?.simpleName)
+    }
     data class Blocked(val verdict: GuardVerdict.Deny) : RawCaptureResult()
 }
 
@@ -56,6 +116,20 @@ private class BitmapPixelSource(private val bitmap: Bitmap) : PixelSource {
     override val height: Int = bitmap.height
     override fun readPixels(x: Int, y: Int, columns: Int, rows: Int, out: IntArray) =
         bitmap.getPixels(out, 0, columns, x, y, columns, rows)
+}
+
+/** Check the original ARGB pixels before a crop, diff or lossy encoder can hide the empty frame. */
+private fun PixelSource.isFullyTransparent(): Boolean {
+    val stripRows = 8
+    val strip = IntArray(width * minOf(stripRows, height))
+    for (y in 0 until height step stripRows) {
+        val rows = minOf(stripRows, height - y)
+        readPixels(0, y, width, rows, strip)
+        for (i in 0 until width * rows) {
+            if (strip[i] ushr 24 != 0) return false
+        }
+    }
+    return true
 }
 
 internal interface ScreenshotCaptureBackend {
@@ -126,38 +200,27 @@ class ScreenshotCapture internal constructor(
 
         var fallbackNote: String? = null
         var result: Pair<Bitmap, String>? = null
-        var lastError: String = "Screenshot failed"
 
         val tryWindowFirst = (normalizedMode == "window" || (normalizedMode == "auto" && canWindow && windowId != null))
         if (tryWindowFirst) {
             if (!canWindow) {
-                return@withLock ScreenshotOutcome.Failure(
-                    "takeScreenshotOfWindow requires Android 14 (API 34+), current API=$sdkInt",
-                    -2,
-                )
+                return@withLock failure("window (API $sdkInt)", RawCaptureResult.Err(ScreenshotIssue.UNSUPPORTED_API), suggestDisplay = true)
             }
             if (windowId == null) {
-                return@withLock ScreenshotOutcome.Failure("window mode requires a valid windowId", -3)
+                return@withLock failure("window", RawCaptureResult.Err(ScreenshotIssue.WINDOW_REQUIRED))
             }
-            when (val r = ops.captureWindow(service, windowId)) {
-                is RawCaptureResult.Blocked -> return@withLock blockedOutcome("window($windowId)", r.verdict)
-                is RawCaptureResult.Ok -> result = r.bitmap to "window"
+            val window = captureWithRetry(recheck = { afterCaptureCheck?.invoke("window") }) {
+                ops.captureWindow(service, windowId)
+            }
+            when (window) {
+                is RawCaptureResult.Blocked -> return@withLock blockedOutcome("window($windowId)", window.verdict)
+                is RawCaptureResult.Ok -> result = window.bitmap to "window"
                 is RawCaptureResult.Err -> {
-                    // Never fall back to display screenshot when window has FLAG_SECURE (code 6)
-                    if (r.code == ERROR_SECURE_WINDOW) {
-                        val secErr = "window($windowId) capture blocked: SECURE_WINDOW (FLAG_SECURE)"
-                        lastStatusSummary = secErr
-                        return@withLock ScreenshotOutcome.SensitiveBlocked(
-                            ruleId = "window.flag_secure",
-                            error = secErr,
-                        )
+                    val cause = failure("window($windowId)", window, suggestDisplay = normalizedMode == "window")
+                    if (normalizedMode == "window" || cause !is ScreenshotOutcome.Failure || cause.issue?.allowDisplayFallback != true) {
+                        return@withLock cause
                     }
-                    lastError = "window($windowId) capture failed: ${errorName(r.code)} (code=${r.code})"
-                    if (normalizedMode == "window") {
-                        lastStatusSummary = lastError
-                        return@withLock ScreenshotOutcome.Failure(lastError, r.code)
-                    }
-                    fallbackNote = lastError
+                    fallbackNote = cause.error
                 }
             }
         }
@@ -166,38 +229,23 @@ class ScreenshotCapture internal constructor(
             // Mandatory full-display sensitive screen re-check immediately before ANY display capture
             // (including mode=display, mode=auto on API < 34, mode=auto with null windowId,
             // and mode=auto falling back from a failed window capture).
-            val preDisplayVerdict = beforeDisplayCapture?.invoke()
+            val preDisplayVerdict = checkGuard(beforeDisplayCapture)
             if (preDisplayVerdict is GuardVerdict.Deny) {
                 return@withLock blockedOutcome("display($displayId)", preDisplayVerdict)
             }
 
-            when (val r = captureDisplayWithRetry(service, displayId, beforeDisplayCapture)) {
-                is RawCaptureResult.Blocked -> return@withLock blockedOutcome("display($displayId)", r.verdict)
-                is RawCaptureResult.Ok -> result = r.bitmap to "display"
-                is RawCaptureResult.Err -> {
-                    val dispErr = "display($displayId) capture failed: ${errorName(r.code)} (code=${r.code})"
-                    val combined = if (fallbackNote != null) "$fallbackNote; fallback $dispErr" else dispErr
-                    lastStatusSummary = combined
-                    return@withLock ScreenshotOutcome.Failure(combined, r.code)
-                }
+            val display = captureWithRetry(recheck = beforeDisplayCapture) {
+                ops.captureDisplay(service, displayId)
+            }
+            when (display) {
+                is RawCaptureResult.Blocked -> return@withLock blockedOutcome("display($displayId)", display.verdict)
+                is RawCaptureResult.Ok -> result = display.bitmap to "display"
+                is RawCaptureResult.Err -> return@withLock failure("display($displayId)", display, fallbackNote)
             }
         }
 
         val (rawBitmap, modeUsed) = result
 
-        // Post-capture sensitive check using the ACTUAL modeUsed (window vs display)
-        val postVerdict = afterCaptureCheck?.invoke(modeUsed)
-        if (postVerdict is GuardVerdict.Deny) {
-            runCatching { rawBitmap.recycle() }
-            val blockedErr = "screenshot($modeUsed) discarded by post-capture guard (rule=${postVerdict.ruleId}): ${postVerdict.reason}"
-            lastStatusSummary = blockedErr
-            return@withLock ScreenshotOutcome.SensitiveBlocked(
-                ruleId = postVerdict.ruleId,
-                error = blockedErr,
-            )
-        }
-
-        // From here on the frame has passed pre- and post-capture checks.
         val zoom = refinement.zoom
         val session = refinement.diffSession
         val tracker = refinement.diffTracker
@@ -207,16 +255,24 @@ class ScreenshotCapture internal constructor(
         var pendingFrame: ScreenDiffTracker.PendingFrame? = null
         var cropped: Bitmap? = null
         val encodedTriple = try {
+            val postVerdict = checkGuard { afterCaptureCheck?.invoke(modeUsed) }
+            if (postVerdict is GuardVerdict.Deny) {
+                return@withLock blockedOutcome("screenshot($modeUsed)", postVerdict)
+            }
             var region: ScreenRegion? = null
-            if (zoom != null || (session != null && tracker != null)) {
+            val checkAlpha = normalizedMode == "display" || normalizedMode == "auto"
+            if (checkAlpha || zoom != null || (session != null && tracker != null)) {
                 val pixels = ops.pixels(rawBitmap)
-                fullSize = pixels.width to pixels.height
                 if (zoom != null && !zoom.fitsWithin(pixels.width, pixels.height)) {
                     return@withLock ScreenshotOutcome.InvalidRequest(
                         error = "zoom=${zoom.headerValue} is outside the captured ${pixels.width}x${pixels.height} image",
                         errorCode = "ZOOM_OUT_OF_BOUNDS",
                     )
                 }
+                if (checkAlpha && pixels.isFullyTransparent()) {
+                    return@withLock failure(modeUsed, RawCaptureResult.Err(ScreenshotIssue.TRANSPARENT_FRAME), fallbackNote)
+                }
+                fullSize = pixels.width to pixels.height
                 region = zoom
                 if (session != null && tracker != null) {
                     val area = zoom ?: ScreenRegion(0, 0, pixels.width, pixels.height)
@@ -253,7 +309,15 @@ class ScreenshotCapture internal constructor(
                 }
             }
             cropped = region?.let { ops.crop(rawBitmap, it) }
-            ops.encode(cropped ?: rawBitmap, format, quality, maxWidth)
+            ops.encode(cropped ?: rawBitmap, format, quality, maxWidth).also {
+                check(it.first.isNotEmpty()) { "Encoder returned an empty image" }
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            return@withLock failure(modeUsed, RawCaptureResult.Err(ScreenshotIssue.ENCODE_FAILED, e), fallbackNote)
+        } catch (e: OutOfMemoryError) {
+            return@withLock failure(modeUsed, RawCaptureResult.Err(ScreenshotIssue.ENCODE_FAILED, e), fallbackNote)
         } finally {
             if (cropped != null && cropped !== rawBitmap) runCatching { cropped.recycle() }
             runCatching { rawBitmap.recycle() }
@@ -287,20 +351,80 @@ class ScreenshotCapture internal constructor(
         )
     }
 
+    internal fun failure(
+        target: String,
+        err: RawCaptureResult.Err,
+        fallbackNote: String? = null,
+        suggestDisplay: Boolean = false,
+    ): ScreenshotOutcome.Error {
+        val issue = ScreenshotIssue.fromCode(err.code)
+        val message = buildString {
+            if (fallbackNote != null) append("$fallbackNote Fallback: ")
+            append("$target capture failed: ${errorCode(err.code)} (code=${err.code})")
+            err.exceptionType?.let { append(" [$it]") }
+            append(". ")
+            append(issue?.reason ?: "Unknown screenshot error. Check service status and target IDs.")
+            if (suggestDisplay && issue?.allowDisplayFallback == true) {
+                append(" For guarded full-display capture try --mode auto or --mode display.")
+            }
+        }
+        lastStatusSummary = message
+        if (issue == ScreenshotIssue.SECURE_WINDOW) {
+            return ScreenshotOutcome.SensitiveBlocked(SensitiveScreenGuard.RULE_FLAG_SECURE, message, err.code)
+        }
+        return ScreenshotOutcome.Failure(message, err.code)
+    }
+
+    private fun checkGuard(check: (() -> GuardVerdict?)?): GuardVerdict? = try {
+        check?.invoke()
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (_: Exception) {
+        GuardVerdict.Deny(SensitiveScreenGuard.RULE_INTERNAL_ERROR, "Could not verify screenshot safety")
+    }
+
     private fun blockedOutcome(target: String, verdict: GuardVerdict.Deny): ScreenshotOutcome.SensitiveBlocked {
-        val msg = "$target capture blocked before capture (rule=${verdict.ruleId}): ${verdict.reason}"
+        val msg = "$target capture blocked (rule=${verdict.ruleId})"
         lastStatusSummary = msg
         return ScreenshotOutcome.SensitiveBlocked(ruleId = verdict.ruleId, error = msg)
+    }
+
+    /** The initial attempt and the single retry share a deadline, including the guard recheck. */
+    private suspend fun captureWithRetry(
+        recheck: (() -> GuardVerdict?)?,
+        capture: suspend () -> RawCaptureResult,
+    ): RawCaptureResult = try {
+        withTimeoutOrNull(8_000L) {
+            val first = capture()
+            if (first !is RawCaptureResult.Err || first.code != AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
+                return@withTimeoutOrNull first
+            }
+            delay(450L)
+            val verdict = checkGuard(recheck)
+            if (verdict is GuardVerdict.Deny) RawCaptureResult.Blocked(verdict) else capture()
+        } ?: RawCaptureResult.Err(ScreenshotIssue.TIMEOUT)
+    } catch (ce: CancellationException) {
+        throw ce
+    } catch (e: SecurityException) {
+        RawCaptureResult.Err(ScreenshotIssue.SECURITY_EXCEPTION, e)
+    } catch (e: Exception) {
+        RawCaptureResult.Err(ScreenshotIssue.REQUEST_FAILED, e)
     }
 
     private val ops: ScreenshotCaptureBackend = backend ?: PlatformBackend()
 
     private inner class PlatformBackend : ScreenshotCaptureBackend {
-        override suspend fun captureWindow(service: AccessibilityService?, windowId: Int): RawCaptureResult =
-            captureWindowWithRetry(service!!, windowId)
+        private val executor = Dispatchers.Default.asExecutor()
+
+        override suspend fun captureWindow(service: AccessibilityService?, windowId: Int): RawCaptureResult {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                return RawCaptureResult.Err(ScreenshotIssue.UNSUPPORTED_API)
+            }
+            return awaitScreenshot { callback -> service!!.takeScreenshotOfWindow(windowId, executor, callback) }
+        }
 
         override suspend fun captureDisplay(service: AccessibilityService?, displayId: Int): RawCaptureResult =
-            captureDisplayOnce(service!!, displayId)
+            awaitScreenshot { callback -> service!!.takeScreenshot(displayId, executor, callback) }
 
         override fun encode(bitmap: Bitmap, format: String, quality: Int, maxWidth: Int?): Triple<ByteArray, String, Pair<Int, Int>> {
             val scaled = downscaleIfNeeded(bitmap, maxWidth)
@@ -313,102 +437,46 @@ class ScreenshotCapture internal constructor(
         }
     }
 
-    private suspend fun captureWindowWithRetry(service: AccessibilityService, windowId: Int): RawCaptureResult {
-        val first = captureWindowOnce(service, windowId)
-        if (first is RawCaptureResult.Err && first.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-            delay(450L)
-            return captureWindowOnce(service, windowId)
-        }
-        return first
-    }
-
-    /** The screen can change during the rate-limit wait, so the pre-capture check is repeated before retrying. */
-    private suspend fun captureDisplayWithRetry(
-        service: AccessibilityService?,
-        displayId: Int,
-        recheck: (() -> GuardVerdict)?,
-    ): RawCaptureResult {
-        val first = ops.captureDisplay(service, displayId)
-        if (first is RawCaptureResult.Err && first.code == AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) {
-            delay(450L)
-            val verdict = recheck?.invoke()
-            if (verdict is GuardVerdict.Deny) return RawCaptureResult.Blocked(verdict)
-            return ops.captureDisplay(service, displayId)
-        }
-        return first
-    }
-
-    private suspend fun captureWindowOnce(service: AccessibilityService, windowId: Int): RawCaptureResult {
-        if (sdkIntProvider() < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            return RawCaptureResult.Err(-2)
-        }
-        val deferred = CompletableDeferred<RawCaptureResult>()
-        val executor = service.mainExecutor
-        try {
-            service.takeScreenshotOfWindow(
-                windowId,
-                executor,
-                object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val bmp = extractSoftwareBitmap(screenshot)
-                        if (bmp != null) {
-                            deferred.complete(RawCaptureResult.Ok(bmp))
-                        } else {
-                            deferred.complete(RawCaptureResult.Err(AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-                        }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        deferred.complete(RawCaptureResult.Err(errorCode))
-                    }
-                },
-            )
-        } catch (_: Throwable) {
-            deferred.complete(RawCaptureResult.Err(AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-        }
-        return withTimeoutOrNull(8_000L) { deferred.await() } ?: RawCaptureResult.Err(-4)
-    }
-
-    private suspend fun captureDisplayOnce(service: AccessibilityService, displayId: Int): RawCaptureResult {
-        val deferred = CompletableDeferred<RawCaptureResult>()
-        val executor = service.mainExecutor
-        try {
-            service.takeScreenshot(
-                displayId,
-                executor,
-                object : AccessibilityService.TakeScreenshotCallback {
-                    override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
-                        val bmp = extractSoftwareBitmap(screenshot)
-                        if (bmp != null) {
-                            deferred.complete(RawCaptureResult.Ok(bmp))
-                        } else {
-                            deferred.complete(RawCaptureResult.Err(AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-                        }
-                    }
-
-                    override fun onFailure(errorCode: Int) {
-                        deferred.complete(RawCaptureResult.Err(errorCode))
-                    }
-                },
-            )
-        } catch (_: Throwable) {
-            deferred.complete(RawCaptureResult.Err(AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR))
-        }
-        return withTimeoutOrNull(8_000L) { deferred.await() } ?: RawCaptureResult.Err(-4)
-    }
-
-    private fun extractSoftwareBitmap(screenshot: AccessibilityService.ScreenshotResult): Bitmap? {
-        val hb = screenshot.hardwareBuffer
-        return try {
-            val wrapped = Bitmap.wrapHardwareBuffer(hb, screenshot.colorSpace) ?: return null
-            try {
-                wrapped.copy(Bitmap.Config.ARGB_8888, false)
-            } finally {
-                wrapped.recycle()
+    internal suspend fun awaitScreenshot(
+        request: (AccessibilityService.TakeScreenshotCallback) -> Unit,
+    ): RawCaptureResult = suspendCancellableCoroutine { continuation ->
+        val delivered = AtomicBoolean()
+        request(object : AccessibilityService.TakeScreenshotCallback {
+            override fun onFailure(errorCode: Int) {
+                if (delivered.compareAndSet(false, true)) {
+                    continuation.resumeWith(Result.success(RawCaptureResult.Err(errorCode)))
+                }
             }
-        } finally {
-            hb.close()
-        }
+
+            override fun onSuccess(screenshot: AccessibilityService.ScreenshotResult) {
+                // Android can deliver a frame after cancellation or timeout. Always close its buffer.
+                if (!delivered.compareAndSet(false, true) || !continuation.isActive) {
+                    runCatching { screenshot.hardwareBuffer.close() }
+                    return
+                }
+                val result = try {
+                    val bitmap = screenshot.hardwareBuffer.use { buffer ->
+                        val wrapped = Bitmap.wrapHardwareBuffer(buffer, screenshot.colorSpace) ?: return@use null
+                        try {
+                            wrapped.copy(Bitmap.Config.ARGB_8888, false)
+                        } finally {
+                            wrapped.recycle()
+                        }
+                    }
+                    if (bitmap == null) RawCaptureResult.Err(ScreenshotIssue.BITMAP_FAILED) else RawCaptureResult.Ok(bitmap)
+                } catch (ce: CancellationException) {
+                    continuation.cancel(ce)
+                    return
+                } catch (e: Exception) {
+                    RawCaptureResult.Err(ScreenshotIssue.BITMAP_FAILED, e)
+                } catch (e: OutOfMemoryError) {
+                    RawCaptureResult.Err(ScreenshotIssue.BITMAP_FAILED, e)
+                }
+                continuation.resume(result) { _, dropped, _ ->
+                    if (dropped is RawCaptureResult.Ok) dropped.bitmap.recycle()
+                }
+            }
+        })
     }
 
     private fun downscaleIfNeeded(bitmap: Bitmap, maxWidth: Int?): Bitmap {
@@ -420,21 +488,14 @@ class ScreenshotCapture internal constructor(
 
     private fun encodeBitmap(bitmap: Bitmap, format: String, quality: Int): Pair<ByteArray, String> {
         val out = ByteArrayOutputStream(64 * 1024)
-        val q = quality.coerceIn(10, 100)
-        return when (format.lowercase()) {
-            "jpg", "jpeg" -> {
-                bitmap.compress(Bitmap.CompressFormat.JPEG, q, out)
-                out.toByteArray() to "image/jpeg"
-            }
-            "webp" -> {
-                bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSY, q, out)
-                out.toByteArray() to "image/webp"
-            }
-            else -> {
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                out.toByteArray() to "image/png"
-            }
+        val (codec, contentType) = when (format.lowercase()) {
+            "jpg", "jpeg" -> Bitmap.CompressFormat.JPEG to "image/jpeg"
+            "webp" -> Bitmap.CompressFormat.WEBP_LOSSY to "image/webp"
+            else -> Bitmap.CompressFormat.PNG to "image/png"
         }
+        val q = if (codec == Bitmap.CompressFormat.PNG) 100 else quality.coerceIn(10, 100)
+        check(bitmap.compress(codec, q, out)) { "Bitmap.compress failed" }
+        return out.toByteArray() to contentType
     }
 
     sealed interface RefinementParse {
@@ -444,6 +505,8 @@ class ScreenshotCapture internal constructor(
 
     companion object {
         const val DIFF_MODE_UNCHANGED = "unchanged"
+        // Android 14 window callback codes, also decoded by clients running on API 32-33.
+        const val ERROR_INVALID_WINDOW = 5
         const val ERROR_SECURE_WINDOW = 6
         val ALLOWED_MODES = setOf("auto", "window", "display")
 
@@ -493,15 +556,9 @@ class ScreenshotCapture internal constructor(
             }
         }
 
-        fun errorName(code: Int): String = when (code) {
-            AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERNAL_ERROR -> "INTERNAL_ERROR"
-            AccessibilityService.ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS -> "NO_ACCESSIBILITY_ACCESS"
-            AccessibilityService.ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> "INTERVAL_TIME_SHORT"
-            AccessibilityService.ERROR_TAKE_SCREENSHOT_INVALID_DISPLAY -> "INVALID_DISPLAY"
-            5 -> "INVALID_WINDOW"
-            6 -> "SECURE_WINDOW"
-            -4 -> "TIMEOUT"
-            else -> "ERROR_$code"
-        }
+        fun errorName(code: Int): String = ScreenshotIssue.fromCode(code)?.name ?: "ERROR_$code"
+
+        internal fun errorCode(code: Int): String =
+            if (code > 0) "ERROR_TAKE_SCREENSHOT_${errorName(code)}" else "SCREENSHOT_${errorName(code)}"
     }
 }

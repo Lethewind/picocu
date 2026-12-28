@@ -1,46 +1,31 @@
-# Gradle / Kotlin / Android build outputs
 .gradle/
 .kotlin/
 build/
 app/build/
 local.properties
 *.apk
-*.aab
-*.ap_
-*.dex
-.cxx/
-captures/
+__pycache__/
+*.pyc
+.DS_Store
+out/
 
-# Keystores, certificates, tokens & environment secrets
+# Local signing, access, and captured device data
 *.jks
 *.keystore
 *.p12
 *.pem
 *.key
 *.token
+*.secret
 .env*
 !.env.example
 keystore.properties
-
-# QA, recording, and diagnostic runtime artifacts
 qa-output/
 recordings/
 diagnostics/
-out/
-
-# Python caches & virtual environments
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
-.pytest_cache/
-.mypy_cache/
-.venv/
-venv/
-
-# IDE & OS artifacts
-.idea/
-*.iml
-.vscode/
-.DS_Store
-Thumbs.db
+.last_lan_endpoint*
+.last_tree_snapshot*
+*.apks
+*.aab
+*.aar
+*.apk.idsig

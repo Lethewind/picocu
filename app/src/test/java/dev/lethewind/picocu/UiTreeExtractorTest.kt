@@ -92,7 +92,13 @@ class UiTreeExtractorTest {
     @Test
     fun formatsCompactTreeForLlmConsumption() {
         val child = sampleNode(ref = "@2", text = "搜索", viewId = "dev.lethewind.bilispace:id/btn_search")
-        val root = sampleNode(ref = "@1", text = null, viewId = null, clickable = false, children = listOf(child))
+        val plain = sampleNode(text = null, viewId = null, clickable = false)
+        val root = plain.copy(children = listOf(
+            child,
+            plain.copy(ref = "@3", stateDescription = "第 3 页"),
+            plain.copy(ref = "@4", actions = listOf("expand")),
+            plain.copy(ref = "@5"),
+        ))
         val win = WindowSnapshot(
             id = 486,
             title = "哔哩空间",
@@ -111,12 +117,15 @@ class UiTreeExtractorTest {
         val resp = TreeSnapshotResponse(
             snapshotId = 7,
             timestampMs = 123456L,
-            totalNodes = 2,
-            windows = listOf(WindowTreeDto(window = win, nodeCount = 2, root = root)),
+            totalNodes = 5,
+            windows = listOf(WindowTreeDto(window = win, nodeCount = 5, root = root)),
         )
         val compact = UiTreeExtractor.formatCompactTree(resp)
         assertTrue(compact.contains("## Window id=486 pkg=dev.lethewind.bilispace title=\"哔哩空间\""))
         assertTrue(compact.contains("[@2 Button text=\"搜索\" id=btn_search (100,50,220,110) click]"))
+        assertTrue(compact.contains("[@3 Button state=\"第 3 页\""))
+        assertTrue(compact.contains("[@4 Button (100,50,220,110) expand]"))
+        assertFalse(compact.contains("[@5 "))
     }
 
     @Test

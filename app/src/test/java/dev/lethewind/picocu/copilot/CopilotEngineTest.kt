@@ -282,7 +282,7 @@ class CopilotEngineTest {
     @Test
     fun cop03_allThreeBackendsPassUnifiedContractAgainstMockServers() = runBlocking {
         val secretStore = InMemorySecretStore()
-        secretStore.put("openai_key", "test-openai-secret-123")
+        secretStore.put("openai_key", "mock-api-01")
         secretStore.put("webhook_key", "test-webhook-hmac-456")
         secretStore.put("mcp_key", "test-mcp-token-789")
 
@@ -297,7 +297,7 @@ class CopilotEngineTest {
                 val body = ex.requestBody.readBytes()
                 if (body.isNotEmpty()) probeSentZeroScreenData.set(false)
                 val auth = ex.requestHeaders.getFirst("Authorization")
-                val code = if (auth == "Bearer test-openai-secret-123") 200 else 401
+                val code = if (auth == "Bearer mock-api-01") 200 else 401
                 val resp = """{"data":[{"id":"demo-model"}]}""".toByteArray()
                 ex.responseHeaders.add("Content-Type", "application/json")
                 ex.sendResponseHeaders(code, resp.size.toLong())
@@ -441,10 +441,10 @@ class CopilotEngineTest {
         val policy = BackendUrlPolicy(
             dnsResolver = DnsResolver { host ->
                 when (host) {
-                    "public.example.com" -> listOf(InetAddress.getByAddress(byteArrayOf(198.toByte(), 51, 100, 34)))
+                    "public.example.com" -> listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
                     "rebind.example" -> listOf(
                         InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 10)),
-                        InetAddress.getByAddress(byteArrayOf(198.toByte(), 51, 100, 8)), // mixed public IP -> must deny!
+                        InetAddress.getByAddress(byteArrayOf(8, 8, 8, 8)), // mixed public IP -> must deny!
                     )
                     "lan-box.example" -> listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 55)))
                     "metadata.example" -> listOf(InetAddress.getByAddress(byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())))
@@ -463,7 +463,7 @@ class CopilotEngineTest {
         assertTrue(policy.validate("http://lan-box.example:18780", allowPlaintextLan = true) is UrlPolicyResult.Allowed)
         // DNS rebinding / mixed public IP denied
         assertTrue(policy.validate("http://rebind.example:18780", allowPlaintextLan = true) is UrlPolicyResult.Denied)
-        // Link-local metadata denied even over HTTPS
+        // Link-local metadata endpoint denied even over HTTPS
         assertTrue(policy.validate("https://metadata.example/latest", allowPlaintextLan = true) is UrlPolicyResult.Denied)
 
         // 2. End-to-end 302 cross-host redirect must NEVER follow or leak Authorization / HMAC secret to target host
@@ -985,7 +985,7 @@ class CopilotEngineTest {
     @Test
     fun secretStoreAesGcmRoundtripAndConfigExportNeverContainsPlaintextSecret() {
         val key = AesGcmEnvelope.generateLocalKeyForTesting()
-        val secret = "sk-live-secret-should-never-appear-in-export"
+        val secret = java.util.UUID.randomUUID().toString()
         val ciphertext = AesGcmEnvelope.encrypt(key, secret.toByteArray(StandardCharsets.UTF_8))
         assertFalse(ciphertext.contains(secret))
         val decrypted = String(AesGcmEnvelope.decrypt(key, ciphertext), StandardCharsets.UTF_8)

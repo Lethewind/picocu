@@ -63,14 +63,10 @@ class V041SpatialCompanionTest {
 
     @Test
     fun platformDetectorSelectsSpatialCompanionOnPicoOsAndOverlayOnStandardAndroid() {
-        // 1. PICO OS 6.x spatial headset (vendor / capability detection)
+        // 1. PICO OS detected by vendor
         val picoHeadset = SpatialPlatformDetector.PlatformSignals(
             manufacturer = "Pico",
             brand = "Pico",
-            model = "PICO XR",
-            device = "pico_xr",
-            board = "pico_xr",
-            sdkInt = 36,
             spatialBuildPlatform = false,
             hasSpatialContainerManager = false,
         )
@@ -102,10 +98,6 @@ class V041SpatialCompanionTest {
         val emulator = SpatialPlatformDetector.PlatformSignals(
             manufacturer = "Google",
             brand = "google",
-            model = "sdk_gphone64_x86_64",
-            device = "emu64xa",
-            board = "goldfish_x86_64",
-            sdkInt = 35,
             spatialBuildPlatform = false,
             hasSpatialContainerManager = false,
         )
@@ -417,7 +409,7 @@ class V041SpatialCompanionTest {
     }
 
     @Test
-    fun manifestAndGradleDeclareCompactSpatialCompanionActivityAndVersion041() {
+    fun manifestAndGradleDeclareCompactSpatialCompanionActivityAndCurrentVersion() {
         val manifest = locateProjectFile("app/src/main/AndroidManifest.xml").readText(StandardCharsets.UTF_8)
         assertTrue(manifest.contains("""android:name=".CopilotCompanionActivity""""))
         assertTrue(manifest.contains("""android:exported="false""""))
@@ -431,8 +423,8 @@ class V041SpatialCompanionTest {
         assertTrue(manifest.contains("""android:name="pico.spatial.windowcontainer.defaultsize.unit""""))
 
         val gradle = locateProjectFile("app/build.gradle").readText(StandardCharsets.UTF_8)
-        assertTrue("versionCode must be bumped to 8", gradle.contains("versionCode 8"))
-        assertTrue("versionName must be bumped to 0.5.0", gradle.contains("""versionName "0.5.0""""))
+        assertTrue(gradle.contains("versionCode ${BuildConfig.VERSION_CODE}"))
+        assertTrue(gradle.contains("""versionName "${BuildConfig.VERSION_NAME}""""))
     }
 
     private fun fakeBitmap(): Bitmap {

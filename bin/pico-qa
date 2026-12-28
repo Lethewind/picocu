@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from qa import __version__ as SERVER_VERSION
 from qa.auditor import AuditConfig
 from qa.client import PicoClient, PicoQAError, load_token
 from qa.recorder import FlowRecorder
@@ -289,6 +290,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pico-qa",
         description="PicoCU Spatial UI Audit, Semantic Record/Replay & Offline HTML Visual Reporter",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {SERVER_VERSION}")
     parser.add_argument(
         "--token-file",
         default=None,

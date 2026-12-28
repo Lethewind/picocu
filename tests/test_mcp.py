@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 import urllib.parse
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -140,6 +141,8 @@ class MockPicoCuServer:
                 self.send_response(status)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(data)))
+                # A capped client can close after reading the headers alone.
+                self.send_header("Connection", "close")
                 for k, v in extra.items():
                     self.send_header(k, v)
                 self.end_headers()
@@ -187,7 +190,8 @@ class MockPicoCuServer:
                     if parent.disable_ping:
                         self._send_json(404, {"ok": False, "error": "Not found: GET /v1/ping"})
                         return
-                    self._send_json(200, {"ok": True, "pong": True, "version": "0.3.0"})
+                    status, body = parent.force_status.get(path, (200, {"ok": True, "pong": True, "version": "0.3.0"}))
+                    self._send_json(status, body)
                     return
 
                 if not self._check_auth():
@@ -449,7 +453,7 @@ def _read_content_length_frames(data: bytes) -> List[Dict[str, Any]]:
 
 
 class PicoCuMcpEndToEndTest(unittest.TestCase):
-    TOKEN = "super-secret-picocu-token-987654"
+    TOKEN = "mock-mcp-01"
 
     def setUp(self) -> None:
         self.mock = MockPicoCuServer(expected_token=self.TOKEN, echo_bad_token_in_error=True)
@@ -644,6 +648,307 @@ class PicoCuMcpEndToEndTest(unittest.TestCase):
         res_unknown = self._call_tool("picocu_health", {"unexpectedArg": 1})
         self.assertTrue(res_unknown["isError"])
         self.assertEqual(json.loads(res_unknown["content"][0]["text"])["code"], "INVALID_ARGUMENT")
+
+    def test_duplicate_tool_arguments_are_rejected_before_dispatch(self):
+        frame = (b'{"id":1,"method":"tools/call","params":{"name":"picocu_health",'
+                 b'"arguments":{"pingOnly":false,"pingOnly":true}}}\n')
+        out = io.BytesIO()
+        self.mcp.serve_stdio(in_stream=io.BytesIO(frame), out_stream=out)
+        self.assertEqual(-32700, json.loads(out.getvalue())["error"]["code"])
+        self.assertFalse(self.mock.requests)
+
+    def test_health_propagates_degraded_service_and_lifecycle_over_http_200(self) -> None:
+        health = {
+            "ok": False,
+            "serviceConnected": True,
+            "windowCount": 0,
+            "healthStatus": "degraded",
+            "errorCode": "ACCESSIBILITY_WINDOWS_EMPTY",
+            "hint": "请重新开启无障碍服务",
+            "serviceLifecycle": {"bindCount": 3, "lastWindowCount": 0, "lastUnbindAtMs": 200},
+        }
+        self.mock.force_status["/v1/health"] = (200, health)
+        result = self._call_tool("picocu_health")
+        self.assertTrue(result["isError"])
+        self.assertEqual(health, json.loads(result["content"][0]["text"]))
+        self.assertFalse(self._call_tool("picocu_health", {"pingOnly": True})["isError"])
+
+    def test_health_legacy_windows_unbind_and_recovery_without_fabricated_counts(self):
+        for fields, state, code in (
+            ({"windowCount": 0}, "degraded", "ACCESSIBILITY_WINDOWS_EMPTY"),
+            ({"windows": []}, "degraded", "ACCESSIBILITY_WINDOWS_EMPTY"),
+            ({"errorCode": "WINDOW_QUERY_FAILED"}, "degraded", "WINDOW_QUERY_FAILED"),
+            ({"serviceConnected": False}, "unhealthy", "ACCESSIBILITY_SERVICE_UNBOUND"),
+            ({"bindingAbnormal": True}, "unhealthy", "ACCESSIBILITY_SERVICE_UNBOUND"),
+            ({"serviceLifecycle": {"bindingAbnormal": True}}, "unhealthy", "ACCESSIBILITY_SERVICE_UNBOUND"),
+        ):
+            with self.subTest(fields=fields):
+                self.mock.force_status["/v1/health"] = (200, {"ok": True, "serviceConnected": True, **fields})
+                result = self._call_tool("picocu_health")
+                data = json.loads(result["content"][0]["text"])
+                self.assertTrue(result["isError"])
+                self.assertFalse(data["ok"])
+                self.assertEqual((state, code), (data["healthStatus"], data["errorCode"]))
+                self.assertIn("pico-cu status", data["hint"])
+        for fields in ({}, {"windowCount": False}, {"healthStatus": "healthy", "windowCount": 2,
+                        "serviceLifecycle": {"lastAnomalyReason": "SERVICE_UNBOUND", "lastInterruptAtMs": None}}):
+            health = {"ok": True, "serviceConnected": True, **fields}
+            self.mock.force_status["/v1/health"] = (200, health)
+            self.assertEqual(health, self.client.health())
+        self.assertFalse(self._call_tool("picocu_health", {"pingOnly": True})["isError"])
+        self.assertEqual("/v1/ping", self.mock.last_request()["path"])
+
+    def test_health_and_ping_redact_nested_diagnostics(self):
+        diagnostic = {"ok": False, "serviceLifecycle": {"bindCount": 2, "note": "Bearer " + self.TOKEN},
+                      "detail": [{"authorization": "private-data"}, "PICOCU_TOKEN=" + self.TOKEN]}
+        for ping in (True, False):
+            self.mock.force_status["/v1/ping" if ping else "/v1/health"] = (200, diagnostic)
+            result = self._call_tool("picocu_health", {"pingOnly": ping})
+            text = result["content"][0]["text"]
+            self.assertNotIn("private-data", text)
+            self.assertNotIn(self.TOKEN, text)
+            self.assertEqual(2, json.loads(text)["serviceLifecycle"]["bindCount"])
+
+    def test_local_health_checks_selected_device_and_preserves_recovery(self):
+        args = {"target": "local", "serial": "USB01"}
+        bridge = {"phase": "health", "hostPort": 18767, "devicePort": 18765, "forwardStatus": "established",
+                  "retryCount": 1, "firstErrorCode": "BRIDGE_UNREACHABLE"}
+        health = {"ok": False, "serviceConnected": True, "windowCount": 0,
+                  "serviceLifecycle": {"bindCount": 3, "serial": "USB01"},
+                  "bridge": dict(bridge, debug="private trace")}
+        error = {"errorCode": "BRIDGE_CONNECTION_CLOSED", "bridge": bridge, "hint": "USB01 " + self.TOKEN}
+        replies = [
+            subprocess.CompletedProcess([], 1, json.dumps(health).encode(), b""),
+            subprocess.CompletedProcess([], 2, b"", json.dumps(error).encode()),
+        ]
+        with mock.patch.object(subprocess, "run", side_effect=replies) as run:
+            for code in ("ACCESSIBILITY_WINDOWS_EMPTY", "BRIDGE_CONNECTION_CLOSED"):
+                result = self._call_tool("picocu_health", args)
+                self.assertTrue(result["isError"])
+                content = json.loads(result["content"][0]["text"])
+                self.assertEqual(code, content["errorCode"])
+                self.assertEqual(bridge, content["bridge"])
+                if code == "ACCESSIBILITY_WINDOWS_EMPTY":
+                    self.assertEqual(3, content["serviceLifecycle"]["bindCount"])
+                else:
+                    self.assertEqual("health", content["stage"])
+                    self.assertIn("adb forward --list", content["hint"])
+                for private in ("private trace", "USB01", self.TOKEN):
+                    self.assertNotIn(private, str(result))
+                self.assertEqual(["--target", "local", "--serial", "USB01", "--transport", "adb", "health"],
+                                 run.call_args.args[0][3:])
+                self.assertEqual(self.TOKEN, run.call_args.kwargs["env"]["PICOCU_TOKEN"])
+            self.assertEqual(2, run.call_count)
+        self.assertFalse(self.mock.requests)
+
+    def test_local_health_rejects_invalid_options_and_untrusted_process_output(self):
+        args = {"target": "local", "serial": "USB01"}
+        with mock.patch.object(subprocess, "run") as run:
+            for invalid in ({"target": "local"}, {"serial": "USB01"}, dict(args, serial="-d"),
+                            dict(args, target="pico"), dict(args, serial="host:0"), dict(args, pingOnly=True)):
+                with self.subTest(args=invalid):
+                    result = self._call_tool("picocu_health", invalid)
+                    self.assertEqual("INVALID_ARGUMENT", json.loads(result["content"][0]["text"])["code"])
+            run.assert_not_called()
+            for status, output in ((0, b'{"ok":true,"ok":"private trace"}'), (2, b"private trace")):
+                run.return_value = subprocess.CompletedProcess([], status, output, output)
+                result = self._call_tool("picocu_health", args)
+                self.assertTrue(result["isError"])
+                self.assertNotIn("private trace", str(result))
+        self.assertFalse(self.mock.requests)
+
+    def test_health_forward_url_without_serial_reports_unknown_forward_and_never_runs_adb(self):
+        client = picocu_client.PicoCuClient("http://127.0.0.1:18767", max_retries=0)
+        server = picocu_server.PicoCuMcpServer(client)
+        for failure, code in ((ConnectionRefusedError(), "BRIDGE_UNREACHABLE"),
+                              (http.client.RemoteDisconnected("private trace"), "BRIDGE_CONNECTION_CLOSED")):
+            with mock.patch.object(subprocess, "run") as run, mock.patch.object(client._transport, "_open_connection") as conn:
+                conn.return_value.getresponse.side_effect = failure
+                result = self._call_tool("picocu_health", mcp_srv=server)
+                self.assertTrue(result["isError"])
+                data = json.loads(result["content"][0]["text"])
+                self.assertEqual((code, "unknown"), (data["code"], data["bridge"]["forwardStatus"]))
+                self.assertNotIn("private trace", str(result))
+                run.assert_not_called()
+
+    def test_native_screenshot_cli_and_safe_metadata(self):
+        tools = self.mcp.handle_message({"id": 1, "method": "tools/list"})["result"]["tools"]
+        schema = next(t for t in tools if t["name"] == "picocu_screenshot")["inputSchema"]
+        self.assertIn("pico-xr", schema["properties"]["mode"]["enum"])
+        self.assertEqual(["target", "serial"], schema["then"]["required"])
+        zoom = next(t for t in tools if t["name"] == "picocu_zoom_region")["inputSchema"]
+        self.assertTrue({"serial", "target", "cleanup"}.isdisjoint(zoom["properties"]))
+        for serial, width, height, kind, max_width in (
+            ("USB01", 2622, 1664, "window_hint", 1280),
+            ("192.0.2.2:5555", 2560, 1440, "fov_hint", 800),
+            ("[2001:db8::1]:5555", 1, 1, "unknown", 0),
+        ):
+            saved = []
+            def run(cmd, **kwargs):
+                self.assertEqual([sys.executable, "-B", str(REPO_ROOT / "bin/pico-cu")], cmd[:3])
+                self.assertEqual(["--target", "local", "--serial", serial, "--transport", "adb"], cmd[3:9])
+                self.assertEqual(["shot", "--mode", "pico-xr", "--max-width", str(max_width)], cmd[9:14])
+                self.assertIn("--cleanup", cmd)
+                self.assertNotIn(self.TOKEN, cmd)
+                self.assertEqual(self.TOKEN, kwargs["env"]["PICOCU_TOKEN"])
+                self.assertNotIn("shell", kwargs)
+                dest = Path(cmd[cmd.index("-o") + 1])
+                saved.append(dest)
+                dest.write_bytes(SAMPLE_PNG)
+                result = {"ok": True, "mode": "pico-xr", "origWidth": width, "origHeight": height,
+                          "origBytes": 256, "bytes": len(SAMPLE_PNG), "width": 1, "height": 1,
+                          "capture_kind": kind, "cleanedUp": True, "deviceFile": "private-name", "output": str(dest)}
+                if max_width == 0:
+                    result["bridge"] = {"phase": "probe", "forwardStatus": "established", "retryCount": 1,
+                                        "hostPort": 18767, "devicePort": 18765,
+                                        "firstErrorCode": "BRIDGE_CONNECTION_CLOSED", "trace": serial}
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(result).encode(), b"")
+
+            args = {"target": "local", "serial": serial, "mode": "pico-xr", "cleanup": True}
+            if max_width != 1280:
+                args["maxWidth"] = max_width
+            with self.subTest(kind=kind), mock.patch.object(subprocess, "run", side_effect=run):
+                result = self._call_tool("picocu_screenshot", args)
+                self.assertFalse(result["isError"], result)
+                image, text = result["content"]
+                self.assertEqual(("image/png", SAMPLE_PNG), (image["mimeType"], base64.b64decode(image["data"])))
+                meta = json.loads(text["text"])
+                self.assertEqual((kind, width, height), (meta["capture_kind"], meta["origWidth"], meta["origHeight"]))
+                self.assertEqual((1, 1, True, max_width), (meta["width"], meta["height"], meta["cleanedUp"], meta["maxWidth"]))
+                if max_width == 0:
+                    self.assertEqual(1, meta["bridge"]["retryCount"])
+                    self.assertEqual("BRIDGE_CONNECTION_CLOSED", meta["bridge"]["firstErrorCode"])
+                else:
+                    self.assertNotIn("bridge", meta)
+                self.assertNotIn(serial, text["text"])
+                self.assertNotIn("private-name", text["text"])
+                self.assertNotIn(str(saved[0]), text["text"])
+                self.assertFalse(saved[0].parent.exists())
+        self.assertFalse(self.mock.requests)
+
+    def test_native_bridge_failure_phases_and_retries_are_redacted(self):
+        args = {"mode": "pico-xr", "target": "local", "serial": "USB01", "cleanup": True, "maxWidth": 0}
+        for code, phase, first in (
+            ("BRIDGE_UNREACHABLE", "probe", "BRIDGE_UNREACHABLE"),
+            ("BRIDGE_CONNECTION_CLOSED", "probe", "BRIDGE_CONNECTION_CLOSED"),
+            ("BRIDGE_CONNECTION_CLOSED", "action", None),
+            ("BRIDGE_CONNECTION_CLOSED", "wait", "BRIDGE_UNREACHABLE"),
+            ("ADB_FORWARD_FAILED", "forward", "BRIDGE_CONNECTION_CLOSED"),
+            ("BRIDGE_PROBE_FAILED", "probe", None),
+        ):
+            bridge = {"phase": phase, "hostPort": 18767, "devicePort": 18765,
+                      "forwardMapping": "mismatch" if phase == "forward" else "matched",
+                      "forwardStatus": "failed" if phase == "forward" else "established", "retryCount": int(bool(first))}
+            if first:
+                bridge["firstErrorCode"] = first
+            raw = {"errorCode": code, "bridge": dict(bridge, device="USB01", trace=self.TOKEN),
+                   "error": "private trace", "hint": "private trace"}
+            proc = subprocess.CompletedProcess([], 2, b"", json.dumps(raw).encode())
+            with self.subTest(phase=phase, code=code), mock.patch.object(subprocess, "run", return_value=proc) as run:
+                result = self._call_tool("picocu_screenshot", args)
+                run.assert_called_once()
+                self.assertTrue(result["isError"])
+                data = json.loads(result["content"][0]["text"])
+                self.assertEqual(("trigger", code, code), (data["stage"], data["errorCode"], data["code"]))
+                self.assertEqual(bridge, data["bridge"])
+                self.assertIn("adb forward --list", data["hint"])
+                self.assertIn("health", data["hint"])
+                if phase == "action":
+                    self.assertIn("相册", data["hint"])
+                for private in ("USB01", self.TOKEN, "private trace"):
+                    self.assertNotIn(private, str(result))
+
+    def test_native_rejects_forged_bridge_metadata_and_duplicate_codes(self):
+        args = {"mode": "pico-xr", "target": "local", "serial": "USB01"}
+        bridge = {"phase": "probe", "forwardStatus": "established", "retryCount": 1,
+                  "firstErrorCode": "BRIDGE_UNREACHABLE", "hostPort": 18767, "devicePort": 18765}
+        for change in ({"phase": "USB01"}, {"retryCount": True}, {"firstErrorCode": self.TOKEN},
+                       {"hostPort": 1234}, {"forwardStatus": "USB01"}):
+            err = json.dumps({"errorCode": "BRIDGE_UNREACHABLE", "bridge": {**bridge, **change}})
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, b"", err.encode())):
+                result = self._call_tool("picocu_screenshot", args)
+                data = json.loads(result["content"][0]["text"])
+                self.assertNotIn("bridge", data)
+                self.assertNotIn("USB01", str(result))
+                self.assertNotIn(self.TOKEN, str(result))
+        err = b'{"errorCode":"USB01","errorCode":"BRIDGE_UNREACHABLE"}'
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, b"", err)):
+            result = self._call_tool("picocu_screenshot", args)
+            self.assertEqual("PICO_XR_REQUEST_FAILED", json.loads(result["content"][0]["text"])["code"])
+
+    def test_native_errors_are_structured_and_redacted(self):
+        args = {"mode": "pico-xr", "target": "local", "serial": "USB01"}
+        for code, stage in (("PICO_XR_ENTRY_MISSING", "trigger"), ("PICO_XR_DCIM_UNAVAILABLE", "trigger"),
+                            ("PICO_XR_ENTRY_NOT_VISIBLE", "trigger"), ("PICO_XR_FILE_TIMEOUT", "wait_file"),
+                            ("PICO_XR_PULL_FAILED", "pull"), ("PICO_XR_REQUEST_FAILED", "trigger")):
+            err = json.dumps({"stage": "private-name", "errorCode": code, "hint": self.TOKEN, "error": "USB01"})
+            with self.subTest(code=code), self.assertLogs(picocu_server.logger, level="WARNING") as logs, \
+                    mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, b"", err.encode())):
+                result = self._call_tool("picocu_screenshot", args)
+                self.assertTrue(result["isError"])
+                data = json.loads(result["content"][0]["text"])
+                self.assertEqual((code, code, stage), (data["code"], data["errorCode"], data["stage"]))
+                self.assertTrue(data["hint"])
+                for private in ("private-name", self.TOKEN, "USB01"):
+                    self.assertNotIn(private, str(result) + str(logs.output))
+
+    def test_native_cli_timeout_corruption_and_size_limit(self):
+        args = {"mode": "pico-xr", "target": "local", "serial": "USB01"}
+        def too_large(cmd, **kwargs):
+            Path(cmd[cmd.index("-o") + 1]).write_bytes(b"!" * 1025)
+            return subprocess.CompletedProcess(cmd, 0, b"{}", b"")
+        self.client.max_screenshot_bytes = 1024
+        for failure, expected in (
+            (subprocess.TimeoutExpired(["USB01"], 1), "PICO_XR_FILE_TIMEOUT"),
+            (lambda *a, **kw: subprocess.CompletedProcess([], 2, b"", b"USB01"), "PICO_XR_REQUEST_FAILED"),
+            (lambda *a, **kw: subprocess.CompletedProcess([], 0, b"USB01", b""), "PICO_XR_PULL_FAILED"),
+            (too_large, "RESPONSE_TOO_LARGE"),
+        ):
+            with mock.patch.object(subprocess, "run", side_effect=failure):
+                result = self._call_tool("picocu_screenshot", args)
+                self.assertTrue(result["isError"])
+                self.assertNotIn("USB01", str(result))
+                metadata = json.loads(result["content"][0]["text"])
+                self.assertEqual(expected, metadata["code"])
+                self.assertIn(metadata["stage"], ("trigger", "wait_file", "pull"))
+                self.assertTrue(metadata["hint"])
+
+    def test_native_and_http_options_are_disjoint_before_io(self):
+        valid = {"mode": "pico-xr", "target": "local", "serial": "USB01"}
+        code = "INVALID_ARGUMENT"
+        invalid = [{"mode": "pico-xr"}, {"serial": "A"}, {"serial": code}, {"serial": "USB01"},
+                   {"cleanup": False}, {"maxWidth": 0},
+                   {"mode": "pico-xr", "serial": "USB01"}, {"mode": "pico-xr", "target": "local"}]
+        invalid.extend(dict(valid, serial=v) for v in ("", " ", "-d", "a:b", "host:65536", "host:0", "USB\n", True, None))
+        for key, value in (("cleanup", "true"), ("target", "pico"), ("transport", "lan"), ("session", "a"),
+                           ("diff", False), ("zoom", "0,0,64,64"), ("format", "png"), ("windowId", 1),
+                           ("displayId", 0), ("pkg", "a.b"), ("quality", 80), ("maxWidth", -1),
+                           ("maxWidth", True), ("maxWidth", 65536), ("output", "file")):
+            invalid.append({**valid, key: value})
+        with mock.patch.object(subprocess, "run") as run:
+            for args in invalid:
+                with self.subTest(args=args):
+                    result = self._call_tool("picocu_screenshot", args)
+                    self.assertTrue(result["isError"])
+                    self.assertEqual(code, json.loads(result["content"][0]["text"])["code"])
+            run.assert_not_called()
+        self.assertFalse(self.mock.requests)
+
+    def test_bridge_transport_rejects_bad_envelopes_without_echo(self):
+        bridge_client = picocu_client.PicoCuClient(bridge_cmd="dummy", max_retries=0)
+        for response in (b"private-data", b'{"status":true}', b'{"status":200,"headers":[]}',
+                         b'{"status":200,"status":200}', b'{"status":200,"body":true}',
+                         b'{"status":200,"bodyBase64":"e30=","body":"private-data"}',
+                         b'{"status":200,"bodyBase64":"private-data"}', b'{"status":200,"bodyBase64":2}'):
+            with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, response, b"")):
+                with self.assertRaises(picocu_client.PicoCuBridgeError) as err:
+                    bridge_client.health()
+                self.assertEqual("BRIDGE_INVALID_RESPONSE", err.exception.code)
+                self.assertNotIn("private-data", str(err.exception.to_dict()))
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, b"", b"private-data")):
+            with self.assertRaises(picocu_client.PicoCuBridgeError) as err:
+                bridge_client.health()
+            self.assertNotIn("private-data", str(err.exception.to_dict()))
 
     def test_all_mcp_tools_direct_v1_action_and_untrusted_screen_notices(self) -> None:
         # 1. health & ping
@@ -849,11 +1154,11 @@ class PicoCuMcpEndToEndTest(unittest.TestCase):
             tf = Path(td) / "token.txt"
             tf.write_text("# comment line\n\nfile-secret-token-111\n", encoding="utf-8")
 
-            env = {"PICOCU_TOKEN": "env-secret-token-222", "PICOCU_TOKEN_FILE": str(tf)}
+            env = {"PICOCU_TOKEN": "env-222", "PICOCU_TOKEN_FILE": str(tf)}
             # Unified precedence: explicit token > explicit token_file > PICOCU_TOKEN > PICOCU_TOKEN_FILE
-            self.assertEqual(picocu_client.resolve_token(token="explicit-333", token_file=str(tf), env=env), "explicit-333")
+            self.assertEqual(picocu_client.resolve_token(token="arg-333", token_file=str(tf), env=env), "arg-333")
             self.assertEqual(picocu_client.resolve_token(token_file=str(tf), env=env), "file-secret-token-111")
-            self.assertEqual(picocu_client.resolve_token(env=env), "env-secret-token-222")
+            self.assertEqual(picocu_client.resolve_token(env=env), "env-222")
             self.assertEqual(picocu_client.resolve_token(env={"PICOCU_TOKEN_FILE": str(tf)}), "file-secret-token-111")
 
         # Control characters rejected
@@ -864,9 +1169,9 @@ class PicoCuMcpEndToEndTest(unittest.TestCase):
 
         # Public plaintext HTTP refuses Bearer token; HTTPS allowed
         with self.assertRaises(picocu_client.PicoCuValidationError) as ctx_pub:
-            picocu_client.PicoCuClient("http://198.51.100.10:18768", token="valid-secret-token")
+            picocu_client.PicoCuClient("http://198.51.100.10:18768", token="mock-token")
         self.assertEqual(ctx_pub.exception.code, "INSECURE_TOKEN_TRANSPORT")
-        c_https = picocu_client.PicoCuClient("https://198.51.100.10:18768", token="valid-secret-token")
+        c_https = picocu_client.PicoCuClient("https://198.51.100.10:18768", token="mock-token")
         self.assertTrue(c_https.auth_configured)
 
         # Wrong token -> 401 UNAUTHORIZED, never leaks token

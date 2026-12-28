@@ -42,11 +42,11 @@ class V04SkydiveAndClipboardContractTest(unittest.TestCase):
     """Validates exact wire-level alignment between Kotlin device endpoints and Python CLI/MCP."""
 
     def setUp(self) -> None:
-        self.mock = MockPicoCuServer(expected_token="contract-token-1234567890")
+        self.mock = MockPicoCuServer(expected_token="mock-v04")
         self.mock.start()
         self.client = PicoCuClient(
             base_url=self.mock.base_url,
-            token="contract-token-1234567890",
+            token="mock-v04",
             timeout=5.0,
             max_retries=0,
         )

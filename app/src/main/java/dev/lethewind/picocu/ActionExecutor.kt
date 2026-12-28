@@ -11,6 +11,36 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Resolve aliases identically before the safety check and before dispatch. */
+internal enum class GlobalAction(val id: Int, val guard: GuardOperation = GuardOperation.GLOBAL_OTHER) {
+    BACK(AccessibilityService.GLOBAL_ACTION_BACK, GuardOperation.GLOBAL_BACK_HOME),
+    HOME(AccessibilityService.GLOBAL_ACTION_HOME, GuardOperation.GLOBAL_BACK_HOME),
+    RECENTS(AccessibilityService.GLOBAL_ACTION_RECENTS),
+    NOTIFICATIONS(AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS),
+    QUICK_SETTINGS(AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS),
+    TAKE_SCREENSHOT(AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT, GuardOperation.SCREENSHOT_DISPLAY),
+    DISMISS_NOTIFICATION_SHADE(AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE);
+
+    companion object {
+        fun resolve(request: ActionRequest): GlobalAction? {
+            val raw = (request.globalAction ?: request.text)?.trim()?.lowercase()?.replace('-', '_') ?: return null
+            val name = raw.removePrefix("keycode_")
+            // KEYCODE_3 and KEYCODE_4 are digit keys. Only bare numbers denote keycode values.
+            if (raw != name && name.toIntOrNull() != null) return null
+            return when (name) {
+                "back", "4" -> BACK
+                "home", "3" -> HOME
+                "recents", "recent", "recent_apps", "app_switch", "appswitch", "187", "312" -> RECENTS
+                "notification", "notifications", "83" -> NOTIFICATIONS
+                "quick_settings", "quicksettings", "qs" -> QUICK_SETTINGS
+                "take_screenshot" -> TAKE_SCREENSHOT
+                "dismiss_notification_shade" -> DISMISS_NOTIFICATION_SHADE
+                else -> null
+            }
+        }
+    }
+}
+
 sealed class SetTextTargetResolution<out T> {
     data class Matched<T>(val target: T, val matchedRef: String?) : SetTextTargetResolution<T>()
     data class Failed(val detail: String, val errorCode: String? = null) : SetTextTargetResolution<Nothing>()
@@ -506,22 +536,15 @@ class ActionExecutor(
     }
 
     private fun handleGlobal(service: AccessibilityService, req: ActionRequest): ActionResponse {
-        val name = (req.globalAction ?: req.text ?: "").lowercase()
-        val actionId = when (name) {
-            "back" -> AccessibilityService.GLOBAL_ACTION_BACK
-            "home" -> AccessibilityService.GLOBAL_ACTION_HOME
-            "recents" -> AccessibilityService.GLOBAL_ACTION_RECENTS
-            "notifications" -> AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
-            "quick_settings" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
-            "take_screenshot" -> AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT
-            "dismiss_notification_shade" -> AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE
-            else -> return ActionResponse(ok = false, action = "global", detail = "Unsupported globalAction: $name")
-        }
-        if (actionId == AccessibilityService.GLOBAL_ACTION_BACK) {
+        val action = GlobalAction.resolve(req) ?: return ActionResponse(
+            ok = false, action = "global", errorCode = "UNSUPPORTED_GLOBAL_ACTION",
+            detail = "Unsupported global action. Raw hardware keycodes require ADB.",
+        )
+        if (action == GlobalAction.BACK) {
             onGlobalBackDispatched?.invoke()
         }
-        val ok = service.performGlobalAction(actionId)
-        return ActionResponse(ok = ok, action = "global", detail = "globalAction=$name ok=$ok")
+        val ok = service.performGlobalAction(action.id)
+        return ActionResponse(ok = ok, action = "global", detail = "globalAction=${action.name.lowercase()} ok=$ok")
     }
 
     private suspend fun dispatchTap(

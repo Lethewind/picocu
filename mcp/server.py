@@ -15,6 +15,7 @@ try:
         PicoCuClient,
         PicoCuError,
         PicoCuValidationError,
+        decode_envelope,
         redact_secrets,
     )
 except ImportError:  # pragma: no cover - direct script execution fallback
@@ -23,12 +24,13 @@ except ImportError:  # pragma: no cover - direct script execution fallback
         PicoCuClient,
         PicoCuError,
         PicoCuValidationError,
+        decode_envelope,
         redact_secrets,
     )
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "picocu-mcp"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "0.6.4"
 
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -80,7 +82,10 @@ def _merge_props(*dicts: Dict[str, Any]) -> Dict[str, Any]:
 TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "picocu_health",
-        "description": "Check PicoCU headset bridge connectivity, version, active window, and capabilities.",
+        "description": (
+            "Check healthStatus and serviceLifecycle. Empty windows or lost binding return errorCode and recovery hint. "
+            "Pass target=local and serial for full health over local ADB with one forward recovery attempt."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -88,8 +93,15 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "If true, call lightweight GET /v1/ping instead of full GET /v1/health.",
                     "default": False,
-                }
+                },
+                "target": {"type": "string", "enum": ["local"], "description": "Use the local ADB forward."},
+                "serial": {
+                    "type": "string", "minLength": 1, "maxLength": 255,
+                    "description": "USB ID or wireless host:port. Requires target=local and full health.",
+                },
             },
+            "if": {"anyOf": [{"required": ["target"]}, {"required": ["serial"]}]},
+            "then": {"required": ["target", "serial"], "properties": {"pingOnly": {"const": False}}},
             "additionalProperties": False,
         },
     },
@@ -153,7 +165,9 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "name": "picocu_screenshot",
         "description": (
-            "Capture a screenshot of a spatial window or display on the headset. "
+            "Capture a window or display, or use pico-xr with target=local and serial for native ADB. "
+            "Native results include capture_kind and original dimensions, or stage and hint on failure. "
+            "Local XR probes before clicking. Bridge failures and recoveries report bridge.phase, forwardStatus and retryCount. "
             "Returns a native MCP image content block (base64 + mimeType) plus a JSON metadata summary."
         ),
         "inputSchema": {
@@ -161,24 +175,29 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "properties": {
                 "mode": {
                     "type": "string",
-                    "enum": ["auto", "window", "display"],
+                    "enum": ["auto", "window", "display", "pico-xr"],
                     "description": "Capture mode (default: auto).",
                     "default": "auto",
                 },
+                "target": {"type": "string", "enum": ["local"], "description": "Required only for pico-xr."},
+                "serial": {
+                    "type": "string", "minLength": 1, "maxLength": 255,
+                    "description": "Required USB ID or wireless host:port for pico-xr.",
+                },
+                "cleanup": {"type": "boolean", "description": "Remove new device image after saving (pico-xr only, default false)."},
                 "windowId": {"type": "integer", "description": "Target window ID for window mode."},
                 "pkg": {"type": "string", "description": "Select window by package name."},
                 "displayId": {"type": "integer", "minimum": 0, "description": "Target display ID (default 0)."},
                 "format": {
                     "type": "string",
                     "enum": ["png", "jpeg"],
-                    "description": "Image encoding format (default: png).",
-                    "default": "png",
+                    "description": "HTTP image encoding only (default: png).",
                 },
                 "quality": {"type": "integer", "minimum": 1, "maximum": 100, "description": "JPEG quality 1..100 (optional)."},
                 "maxWidth": {
                     "type": "integer",
-                    "minimum": 1,
-                    "description": f"Max image width in pixels for downscaling (default: {DEFAULT_SCREENSHOT_MAX_WIDTH}).",
+                    "minimum": 0,
+                    "description": f"Max image width (0=original for pico-xr only) in pixels for downscaling (default: {DEFAULT_SCREENSHOT_MAX_WIDTH}).",
                     "default": DEFAULT_SCREENSHOT_MAX_WIDTH,
                 },
                 "diff": {
@@ -193,6 +212,18 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional lossless region crop 'x,y,w,h' (Skydive v0.4.0+).",
                 },
+            },
+            "if": {"properties": {"mode": {"const": "pico-xr"}}, "required": ["mode"]},
+            "then": {
+                "required": ["target", "serial"],
+                "properties": {
+                    "maxWidth": {"maximum": 65535},
+                    "windowId": False, "pkg": False, "displayId": False, "format": False,
+                    "quality": False, "diff": False, "session": False, "zoom": False,
+                },
+            },
+            "else": {
+                "properties": {"maxWidth": {"minimum": 1}, "target": False, "serial": False, "cleanup": False},
             },
             "additionalProperties": False,
         },
@@ -536,7 +567,7 @@ def validate_tool_arguments(schema: Dict[str, Any], arguments: Any) -> None:
         unknown = [k for k in arguments.keys() if k not in props]
         if unknown:
             raise PicoCuValidationError(
-                f"Unknown parameter(s): {', '.join(sorted(unknown))}",
+                "Unknown tool parameter",
                 code="INVALID_ARGUMENT",
             )
 
@@ -619,7 +650,7 @@ def validate_tool_arguments(schema: Dict[str, Any], arguments: Any) -> None:
 
         if "enum" in pschema and val not in pschema["enum"]:
             raise PicoCuValidationError(
-                f"Parameter '{key}' must be one of {pschema['enum']}, got {val!r}",
+                f"Parameter '{key}' must be one of {pschema['enum']}",
                 code="INVALID_ARGUMENT",
             )
 
@@ -688,7 +719,12 @@ class PicoCuMcpServer:
     # --- Tool implementations ---
 
     def _tool_health(self, args: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
-        data = self.client.ping() if args.get("pingOnly") else self.client.health()
+        if "target" in args or "serial" in args:
+            if args.get("pingOnly"):
+                raise PicoCuValidationError("Local ADB health requires a full check", code="INVALID_ARGUMENT")
+            data = self.client.health(target=args.get("target"), serial=args.get("serial"))
+        else:
+            data = self.client.ping() if args.get("pingOnly") else self.client.health()
         return _json_text_content(data), not bool(data.get("ok", True))
 
     def _tool_windows(self, _args: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
@@ -720,12 +756,17 @@ class PicoCuMcpServer:
         return _json_text_content(_annotate_untrusted_json(data)), not bool(data.get("ok", True))
 
     def _tool_screenshot(self, args: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], bool]:
+        if args.get("mode") != "pico-xr" and args.get("maxWidth") == 0:
+            raise PicoCuValidationError("HTTP maxWidth must be positive", code="INVALID_ARGUMENT")
         shot = self.client.screenshot(
-            mode=str(args.get("mode", "auto")),
+            mode=args.get("mode", "auto"),
+            target=args.get("target"),
+            serial=args.get("serial"),
+            cleanup=args.get("cleanup"),
             window_id=args.get("windowId"),
             pkg=args.get("pkg"),
             display_id=args.get("displayId"),
-            fmt=str(args.get("format", "png")),
+            fmt=args.get("format"),
             quality=args.get("quality"),
             max_width=args.get("maxWidth"),
             diff=args.get("diff"),
@@ -998,7 +1039,7 @@ class PicoCuMcpServer:
             elif method == "notifications/cancelled":
                 logger.debug("MCP request cancelled")
             else:
-                logger.debug("Ignoring notification: %s", method)
+                logger.debug("Ignoring notification")
             return None
 
         if params is None:
@@ -1040,7 +1081,7 @@ class PicoCuMcpServer:
         if method == "tools/call":
             tool_name = params.get("name")
             if not isinstance(tool_name, str) or tool_name not in _TOOL_BY_NAME:
-                return self._err(msg_id, JSONRPC_INVALID_PARAMS, f"Unknown tool: {tool_name!r}")
+                return self._err(msg_id, JSONRPC_INVALID_PARAMS, "Unknown tool")
             arguments = params.get("arguments")
             if arguments is None:
                 arguments = {}
@@ -1063,17 +1104,22 @@ class PicoCuMcpServer:
                 content, is_error = handler(arguments)
                 return self._ok(msg_id, {"content": content, "isError": is_error})
             except PicoCuError as exc:
-                logger.warning("Tool %s failed [%s]: %s", tool_name, exc.code, exc)
+                payload = exc.to_dict()
+                serial = arguments.get("serial")
+                secrets = (getattr(self.client, "_token", None), serial if isinstance(serial, str) else None)
+                for key in ("error", "detail", "hint"):
+                    if isinstance(payload.get(key), str):
+                        payload[key] = redact_secrets(payload[key], secrets)
+                logger.warning("Tool %s failed", tool_name)
                 return self._ok(
                     msg_id,
                     {
-                        "content": _json_text_content(exc.to_dict()),
+                        "content": _json_text_content(payload),
                         "isError": True,
                     },
                 )
             except Exception as exc:  # pragma: no cover - defensive guard
-                secrets = (self.client._token,) if getattr(self.client, "_token", None) else ()
-                clean = redact_secrets(f"{type(exc).__name__}: {exc}", secrets)
+                clean = "Unexpected tool error"
                 # Never log raw stack trace (could expose secrets/local variables)
                 logger.error("Unexpected error in tool %s: %s", tool_name, clean)
                 return self._ok(
@@ -1084,7 +1130,7 @@ class PicoCuMcpServer:
                     },
                 )
 
-        return self._err(msg_id, JSONRPC_METHOD_NOT_FOUND, f"Method not found: {method}")
+        return self._err(msg_id, JSONRPC_METHOD_NOT_FOUND, "Method not found")
 
     # --- stdio framing loop (supports NDJSON & Content-Length framing) ---
 
@@ -1139,7 +1185,7 @@ class PicoCuMcpServer:
                 try:
                     length = int(cl_str)
                 except ValueError:
-                    raise FrameProtocolError(f"Invalid Content-Length header: {cl_str!r}", framing="content-length") from None
+                    raise FrameProtocolError("Invalid Content-Length header", framing="content-length") from None
                 if length <= 0:
                     raise FrameProtocolError(f"Non-positive Content-Length header: {length}", framing="content-length")
                 if length > max_frame_bytes:
@@ -1237,11 +1283,11 @@ class PicoCuMcpServer:
                 continue
 
             try:
-                msg = json.loads(raw_bytes.decode("utf-8"))
-            except Exception as exc:
+                msg = decode_envelope(raw_bytes)
+            except (ValueError, RecursionError):
                 self.write_frame(
                     writer,
-                    self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}"),
+                    self._err(None, JSONRPC_PARSE_ERROR, "Invalid JSON request"),
                     framing=framing,
                     max_response_bytes=self.max_response_bytes,
                 )

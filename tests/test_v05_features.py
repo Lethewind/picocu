@@ -32,7 +32,7 @@ _cli_loader.exec_module(pico_cu)
 
 
 class _MockV05DeviceHandler(http.server.BaseHTTPRequestHandler):
-    token = "v05-test-bearer-token"
+    token = "test-v05"
     records: List[Dict[str, Any]] = []
     clipboard_state: Dict[str, Any] = {"text": "hello-from-headset", "sensitive": False, "label": "PicoCU"}
     force_wait_stable_timeout = False

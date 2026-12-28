@@ -45,6 +45,7 @@ data class ConsoleFacts(
     val privateInterfaceCount: Int = 0,
     val maskedToken: String = "••••••",
     val visibleWindowCount: Int = 0,
+    val windowReadDegraded: Boolean = false,
     val windows: List<WindowRow> = emptyList(),
     val foldedWindowCount: Int = 0,
     val capabilities: List<Capability> = emptyList(),
@@ -69,18 +70,21 @@ object ConsolePresenter {
     fun serviceStatus(f: ConsoleFacts): StatusLabel = when {
         !f.serviceConnected -> StatusLabel("等待授权", StatusTone.WARNING)
         f.emergencyStopped -> StatusLabel("急停已锁定", StatusTone.DANGER)
+        f.windowReadDegraded -> StatusLabel("读窗异常", StatusTone.WARNING)
         else -> StatusLabel("在线运行中", StatusTone.ACTIVE)
     }
 
     fun heroHeadline(f: ConsoleFacts): String = when {
         !f.serviceConnected -> "等待开启无障碍服务"
         f.emergencyStopped -> "远控已锁定"
+        f.windowReadDegraded -> "已连接，未读到窗口"
         else -> controlStateLabel(f.controlState)
     }
 
     fun heroSummary(f: ConsoleFacts): String = when {
         !f.serviceConnected -> "开启「PicoCU 空间测试助手」后自动连接。"
         f.emergencyStopped -> "外部请求已阻断，可随时恢复遥控。"
+        f.windowReadDegraded -> "打开应用窗口后重试。若仍无窗口，请重启无障碍服务。"
         f.sensitiveRuleId != null -> "敏感页防护生效中，相关窗口不会被读取或截屏。"
         else -> "本机通道与安全护栏运行正常。"
     }
@@ -104,7 +108,11 @@ object ConsolePresenter {
 
     /** Three at-a-glance signals under the hero headline. */
     fun heroSignals(f: ConsoleFacts): List<StatusLabel> = if (!f.serviceConnected) emptyList() else listOf(
-        if (f.emergencyStopped) StatusLabel("通道阻断", StatusTone.DANGER) else StatusLabel("通道就绪", StatusTone.ACTIVE),
+        when {
+            f.emergencyStopped -> StatusLabel("通道阻断", StatusTone.DANGER)
+            f.windowReadDegraded -> StatusLabel("无可读窗口", StatusTone.WARNING)
+            else -> StatusLabel("通道就绪", StatusTone.ACTIVE)
+        },
         safetyStatus(f),
         if (f.backendTypeLabel == null) StatusLabel("后端未配", StatusTone.NEUTRAL) else StatusLabel("后端就绪", StatusTone.ACTIVE),
     )
@@ -130,6 +138,7 @@ object ConsolePresenter {
     fun controlStateTone(f: ConsoleFacts): StatusTone = when {
         !f.serviceConnected -> StatusTone.WARNING
         f.emergencyStopped -> StatusTone.DANGER
+        f.windowReadDegraded -> StatusTone.WARNING
         f.controlState == ControlState.CONTROLLING.name -> StatusTone.WARNING
         f.controlState == ControlState.OBSERVING.name -> StatusTone.INFO
         else -> StatusTone.ACTIVE

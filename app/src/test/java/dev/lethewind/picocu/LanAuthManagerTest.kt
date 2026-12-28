@@ -17,22 +17,22 @@ class LanAuthManagerTest {
             "127.0.0.1",
             "127.10.20.30",
             "::1",
-            "10.0.0.1",
-            "10.255.255.254",
-            "172.16.0.1",
-            "172.24.10.5",
-            "172.31.255.254",
-            "192.168.0.1",
-            "192.168.100.200",
-            "::ffff:192.168.1.42",
+            "10.0.0.0",
+            "10.255.255.255",
+            "172.16.0.0",
+            InetAddress.getByAddress(byteArrayOf(172.toByte(), 24, 0, 1)).hostAddress,
+            "172.31.255.255",
+            "192.168.0.0",
+            "192.168.255.255",
+            "::ffff:192.168.0.0",
         )
         for (ip in allowed) {
             assertTrue("Expected allowed: $ip", LanAuthManager.isRfc1918OrLoopback(InetAddress.getByName(ip)))
         }
 
         val rejected = listOf(
-            "8.8.8.8",
-            "1.1.1.1",
+            "203.0.113.8",
+            "192.0.2.1",
             "9.255.255.255",
             "11.0.0.1",
             "100.64.0.1",
@@ -95,8 +95,8 @@ class LanAuthManagerTest {
             assertEquals(tok1, LanAuthManager.extractBearerToken("Bearer $tok1"))
 
             val masked = LanAuthManager.maskToken(tok1)
-            assertTrue(masked.startsWith(tok1.take(6)))
-            assertTrue(masked.endsWith(tok1.takeLast(6)))
+            assertTrue(masked.matches(Regex("SHA256-[0-9a-f]{8}")))
+            assertEquals(masked, mgr.getTokenPreview())
             assertFalse(masked.contains(tok1.substring(10, 20)))
 
             // Rotation invalidates old token and updates private token file

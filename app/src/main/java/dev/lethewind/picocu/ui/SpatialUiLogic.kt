@@ -1,5 +1,7 @@
 package dev.lethewind.picocu.ui
 
+import dev.lethewind.picocu.LanAuthManager
+
 /**
  * Pure-Kotlin UI layout, privacy formatting, blocklist validation, and overlay geometry logic
  * so every interactive behavior is deterministically unit-testable on JVM.
@@ -53,15 +55,10 @@ object SpatialUiLogic {
             DashboardLayoutMode.SINGLE_COLUMN
         }
 
-    /**
-     * Masks Bearer tokens to first-4 / last-4 preview (e.g. `a1b2••••9f0e`).
-     * Never exposes the full token or reveals raw characters of short strings.
-     */
+    /** Show the same short fingerprint as the CLI and LAN configuration response. */
     fun maskTokenPreview(token: String?): String {
         val clean = token?.trim().orEmpty()
-        if (clean.isEmpty()) return "未生成"
-        if (clean.length <= 8) return "••••••"
-        return "${clean.take(4)}••••${clean.takeLast(4)}"
+        return if (clean.isEmpty()) "未生成" else LanAuthManager.maskToken(clean)
     }
 
     /**

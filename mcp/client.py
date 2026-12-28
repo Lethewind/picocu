@@ -14,12 +14,25 @@ import shlex
 import socket
 import ssl
 import subprocess
+import sys
+import tempfile
 import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+if __package__:
+    from .device_contract import (
+        BRIDGE_ERRORS, LOCAL_ADB_PORT, bridge_connection_code, bridge_details, bridge_error,
+        complete_xr_image, diagnose_health, xr_capture_kind, xr_error, xr_image_size,
+    )
+else:
+    from device_contract import (
+        BRIDGE_ERRORS, LOCAL_ADB_PORT, bridge_connection_code, bridge_details, bridge_error,
+        complete_xr_image, diagnose_health, xr_capture_kind, xr_error, xr_image_size,
+    )
 
 DEFAULT_PICOCU_URL = "http://127.0.0.1:18765"
 DEFAULT_TIMEOUT_SEC = 15.0
@@ -36,6 +49,11 @@ APK_ZIP_MAGIC = b"PK\x03\x04"
 _COMPACT_SNAPSHOT_RE = re.compile(r"^#\s*Snapshot\s+(\d+)\b", re.MULTILINE)
 _PKG_NAME_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 _BEARER_RE = re.compile(r"(?i)(Bearer\s+)(?!\[REDACTED\])([^\s\"',;\]}]+)")
+_ASSIGNMENT_RE = re.compile(
+    r"""(?i)(\b(?:(?:picocu|openai|anthropic)_)?(?:api[_-]?key|token|secret|password|authorization|serial)\b["']?\s*[:=]\s*)"""
+    r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;&}]+)"""
+)
+_KEY_RE = re.compile(r"\b(?:[a-fA-F0-9]{64}|sk-[\w-]{12,}|gh[pousr]_\w{20,})\b")
 _PROTECTED_PKG_PREFIXES = (
     "android",
     "com.android.",
@@ -47,15 +65,50 @@ _PROTECTED_PKG_PREFIXES = (
 )
 
 
+def decode_envelope(raw: bytes) -> Any:
+    """Reject duplicate JSON fields before dispatching a command or using a bridge reply."""
+    def unique_fields(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError("Duplicate JSON field")
+        return obj
+
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields)
+
+
 def redact_secrets(text: str, secrets: Iterable[Optional[str]] = ()) -> str:
     """Scrub configured tokens and Bearer credentials from error/log text."""
     if not text:
         return text
     out = _BEARER_RE.sub(r"\1[REDACTED]", text)
+    out = _ASSIGNMENT_RE.sub(r"\1[REDACTED]", out)
+    out = _KEY_RE.sub("[REDACTED]", out)
     for secret in secrets:
-        if secret and len(secret) >= 4:
+        if not secret:
+            continue
+        if len(secret) < 8:
+            # Short identifiers can be substrings of stable machine codes.
+            out = re.sub(r"(?<!\w)" + re.escape(secret) + r"(?!\w)", "[REDACTED]", out)
+        else:
             out = out.replace(secret, "[REDACTED]")
     return out
+
+
+def _redact_diagnostics(value: Any, secrets: Tuple[Optional[str], ...]) -> Any:
+    """Keep the device health schema intact, including nested lifecycle diagnostics."""
+    if isinstance(value, dict):
+        result = {}
+        for key, item in value.items():
+            if key.lower() in {"token", "authorization", "password", "secret", "apikey", "api_key", "serial"}:
+                result[key] = "[REDACTED]"
+            else:
+                result[key] = _redact_diagnostics(item, secrets)
+        return result
+    if isinstance(value, list):
+        return [_redact_diagnostics(item, secrets) for item in value]
+    if isinstance(value, str):
+        return redact_secrets(value, secrets)
+    return value
 
 
 def validate_token_value(token: str) -> str:
@@ -105,14 +158,14 @@ def _read_token_from_file(file_path: str) -> str:
     p = Path(file_path.strip()).expanduser()
     if not p.is_file():
         raise PicoCuValidationError(
-            f"Token file not found: {p}",
+            "Token file not found",
             code="TOKEN_FILE_NOT_FOUND",
         )
     try:
         content = p.read_text(encoding="utf-8")
     except OSError as exc:
         raise PicoCuValidationError(
-            f"Unable to read token file '{p}': {exc.strerror or exc}",
+            "Unable to read token file",
             code="TOKEN_FILE_READ_ERROR",
         ) from None
     for line in content.splitlines():
@@ -120,7 +173,7 @@ def _read_token_from_file(file_path: str) -> str:
         if stripped and not stripped.startswith("#"):
             return validate_token_value(stripped)
     raise PicoCuValidationError(
-        f"Token file is empty: {p}",
+        "Token file is empty",
         code="TOKEN_FILE_EMPTY",
     )
 
@@ -171,7 +224,7 @@ class PicoCuError(RuntimeError):
         clean_msg = redact_secrets(message, secrets)
         clean_detail = redact_secrets(detail, secrets) if detail else None
         super().__init__(clean_msg)
-        self.code = code
+        self.code = redact_secrets(code, secrets)
         self.status_code = status_code
         self.detail = clean_detail
         self.retryable = retryable
@@ -217,6 +270,27 @@ class PicoCuBridgeError(PicoCuError):
     pass
 
 
+class LocalHealthError(PicoCuConnectionError):
+    def __init__(self, code: str, bridge: Dict[str, Any], *, retryable: bool = False) -> None:
+        super().__init__(BRIDGE_ERRORS[code], code=code, retryable=retryable)
+        self.bridge = bridge
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**bridge_error(self.code, self.bridge), "code": self.code, "stage": "health"}
+
+
+class NativeScreenshotError(PicoCuError):
+    """Only publish known CLI diagnostics. Never echo process output or paths."""
+
+    def __init__(self, code: str, bridge: Optional[Dict[str, Any]] = None) -> None:
+        error = xr_error(code, bridge)
+        super().__init__(error["error"], code=error["errorCode"])
+        self.bridge = bridge
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**xr_error(self.code, self.bridge), "code": self.code, "mode": "pico-xr"}
+
+
 @dataclass
 class HttpResult:
     status: int
@@ -244,6 +318,13 @@ class ScreenshotResult:
     full_size: Optional[str] = None
     session: Optional[str] = None
     zoom: Optional[str] = None
+    capture_kind: Optional[str] = None
+    orig_width: Optional[int] = None
+    orig_height: Optional[int] = None
+    orig_bytes: Optional[int] = None
+    max_width: Optional[int] = None
+    cleaned_up: Optional[bool] = None
+    bridge: Optional[Dict[str, Any]] = None
 
     def summary_dict(self) -> Dict[str, Any]:
         meta: Dict[str, Any] = {
@@ -281,7 +362,87 @@ class ScreenshotResult:
             meta["session"] = self.session
         if self.zoom is not None:
             meta["zoom"] = self.zoom
+        if self.bridge is not None:
+            meta["bridge"] = self.bridge
+        if self.capture_kind is not None:
+            meta.update(
+                capture_kind=self.capture_kind,
+                origWidth=self.orig_width,
+                origHeight=self.orig_height,
+                origBytes=self.orig_bytes,
+                maxWidth=self.max_width,
+                cleanedUp=self.cleaned_up,
+            )
         return meta
+
+
+def _valid_adb_serial(serial: Optional[str]) -> bool:
+    if not isinstance(serial, str) or not 1 <= len(serial) <= 255:
+        return False
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", serial):
+        return True
+    host, _, port = serial.rpartition(":")
+    if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
+        return False
+    try:
+        if host.startswith("[") and host.endswith("]"):
+            ipaddress.IPv6Address(host[1:-1])
+        elif re.fullmatch(r"[0-9.]+", host):
+            ipaddress.IPv4Address(host)
+        else:
+            return all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", part)
+                       for part in host.split("."))
+    except ValueError:
+        return False
+    return True
+
+
+def _cli_bridge_details(value: Any, *, health: bool = False) -> Optional[Dict[str, Any]]:
+    """Rebuild the fixed local forward description, never copy arbitrary CLI fields."""
+    if not isinstance(value, dict):
+        return None
+    phase = value.get("phase")
+    phases = ("forward", "health") if health else ("forward", "probe", "action", "wait")
+    if phase not in phases:
+        return None
+    first = value.get("firstErrorCode")
+    if first is not None and first not in ("BRIDGE_UNREACHABLE", "BRIDGE_CONNECTION_CLOSED"):
+        return None
+    expected = bridge_details(phase, first)
+    if any(type(value.get(k)) is not type(v) or value[k] != v for k, v in expected.items()):
+        return None
+    mapping = value.get("forwardMapping")
+    if mapping in ("matched", "mismatch", "missing", "unknown"):
+        expected["forwardMapping"] = mapping
+    return expected
+
+
+def _cli_error(stderr: bytes) -> Dict[str, Any]:
+    try:
+        data = decode_envelope(stderr)
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) and isinstance(data.get("errorCode"), str) else {}
+
+
+def _native_result(meta: Any, data: bytes, max_width: int) -> ScreenshotResult:
+    if not isinstance(meta, dict) or meta.get("ok") is not True or meta.get("mode") != "pico-xr":
+        raise NativeScreenshotError("PICO_XR_PULL_FAILED")
+    for field_name in ("width", "height", "origWidth", "origHeight", "bytes", "origBytes"):
+        if type(meta.get(field_name)) is not int or meta[field_name] <= 0:
+            raise NativeScreenshotError("PICO_XR_PULL_FAILED")
+    if (len(data) != meta["bytes"] or not complete_xr_image(data)
+            or xr_image_size(data) != (meta["width"], meta["height"])
+            or not isinstance(meta.get("cleanedUp"), bool)):
+        raise NativeScreenshotError("PICO_XR_PULL_FAILED")
+    return ScreenshotResult(
+        data=data, mime_type="image/png" if data.startswith(b"\x89PNG") else "image/jpeg",
+        mode_used="pico-xr", width=meta["width"], height=meta["height"],
+        orig_width=meta["origWidth"], orig_height=meta["origHeight"], orig_bytes=meta["origBytes"],
+        capture_kind=xr_capture_kind(meta["origWidth"], meta["origHeight"]),
+        max_width=max_width, cleaned_up=meta["cleanedUp"],
+        bridge=_cli_bridge_details(meta.get("bridge")),
+    )
 
 
 ZOOM_MIN_SIDE = 16
@@ -299,7 +460,7 @@ def parse_zoom_region(raw: str) -> str:
     vals: List[int] = []
     for p in parts:
         if not re.fullmatch(r"[+-]?\d+", p):
-            raise PicoCuValidationError(f"Invalid integer in zoom (must be integer pixels): {p!r}", code="INVALID_ARGUMENT")
+            raise PicoCuValidationError("Invalid integer in zoom (must be integer pixels)", code="INVALID_ARGUMENT")
         vals.append(int(p))
     x, y, w, h = vals
     if x < 0 or y < 0:
@@ -391,12 +552,13 @@ class DirectHttpTransport:
             port = parsed.port
         except ValueError as exc:
             raise PicoCuValidationError(
-                f"Invalid PICOCU_URL: {exc}",
+                "Invalid PICOCU_URL",
                 code="INVALID_URL",
             ) from None
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username is not None
+                or parsed.password is not None or parsed.query or parsed.fragment):
             raise PicoCuValidationError(
-                f"Invalid PICOCU_URL (must be http:// or https://): {base_url}",
+                "Invalid PICOCU_URL (expected HTTP(S) base URL without credentials, query or fragment)",
                 code="INVALID_URL",
             )
         self.scheme = parsed.scheme
@@ -476,15 +638,20 @@ class DirectHttpTransport:
             raise PicoCuTimeoutError(
                 f"Request timed out after {timeout:.1f}s: {method} {path}",
                 code="TIMEOUT",
-                detail=str(exc),
                 retryable=True,
                 secrets=secrets,
             ) from None
         except (OSError, http.client.HTTPException) as exc:
+            if (path in ("/v1/health", "/v1/ping") and self.scheme == "http"
+                    and self.host in ("127.0.0.1", "localhost", "::1") and self.port == LOCAL_ADB_PORT):
+                code = bridge_connection_code(exc)
+                if code:
+                    # A URL alone does not identify the ADB device that owns the forward.
+                    details = {"phase": "health", "hostPort": self.port, "forwardStatus": "unknown"}
+                    raise LocalHealthError(code, details, retryable=True) from None
             raise PicoCuConnectionError(
-                f"Failed to connect to PicoCU at {self.base_url} ({method} {path}): {exc}",
+                f"Failed to connect to PicoCU ({method} {path})",
                 code="CONNECTION_ERROR",
-                detail=str(exc),
                 retryable=True,
                 secrets=secrets,
             ) from None
@@ -557,30 +724,26 @@ class SubprocessBridgeTransport:
             ) from None
         except OSError as exc:
             raise PicoCuBridgeError(
-                f"Failed to start bridge command ({Path(self.argv[0]).name}): {exc.strerror or type(exc).__name__}",
+                "Failed to start bridge command",
                 code="BRIDGE_EXEC_ERROR",
                 retryable=False,
                 secrets=secrets,
             ) from None
 
-        stdout_text = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
-        stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
         if proc.returncode != 0:
             raise PicoCuBridgeError(
-                f"Bridge command exited with code {proc.returncode}: {stderr_text or stdout_text}",
+                f"Bridge command exited with code {proc.returncode}",
                 code="BRIDGE_ERROR",
-                detail=stderr_text or stdout_text,
                 retryable=False,
                 secrets=secrets,
             )
 
         try:
-            resp_obj = json.loads(stdout_text)
-        except Exception as exc:
+            resp_obj = decode_envelope(proc.stdout)
+        except (ValueError, RecursionError):
             raise PicoCuBridgeError(
-                f"Bridge command returned invalid JSON: {exc}",
+                "Bridge command returned invalid JSON",
                 code="BRIDGE_INVALID_RESPONSE",
-                detail=stdout_text[:300],
                 retryable=False,
                 secrets=secrets,
             ) from None
@@ -592,17 +755,27 @@ class SubprocessBridgeTransport:
                 secrets=secrets,
             )
 
-        status = int(resp_obj["status"])
-        raw_headers = resp_obj.get("headers") or {}
-        resp_headers = {str(k).lower(): str(v) for k, v in raw_headers.items()}
+        status = resp_obj["status"]
+        raw_headers = resp_obj.get("headers", {})
+        if (type(status) is not int or not 100 <= status <= 599 or not isinstance(raw_headers, dict)
+                or not all(isinstance(v, str) for v in raw_headers.values())):
+            raise PicoCuBridgeError("Invalid bridge status or headers", code="BRIDGE_INVALID_RESPONSE")
+        resp_headers = {k.lower(): v for k, v in raw_headers.items()}
         if resp_obj.get("bodyBase64") is not None:
-            resp_body = base64.b64decode(resp_obj["bodyBase64"])
+            if resp_obj.get("body") is not None:
+                raise PicoCuBridgeError("Ambiguous bridge body", code="BRIDGE_INVALID_RESPONSE")
+            try:
+                resp_body = base64.b64decode(resp_obj["bodyBase64"], validate=True)
+            except (ValueError, TypeError):
+                raise PicoCuBridgeError("Invalid bridge body encoding", code="BRIDGE_INVALID_RESPONSE") from None
         elif resp_obj.get("body") is not None:
             body_val = resp_obj["body"]
             if isinstance(body_val, (dict, list)):
                 resp_body = json.dumps(body_val, ensure_ascii=False).encode("utf-8")
+            elif isinstance(body_val, str):
+                resp_body = body_val.encode("utf-8")
             else:
-                resp_body = str(body_val).encode("utf-8")
+                raise PicoCuBridgeError("Invalid bridge body", code="BRIDGE_INVALID_RESPONSE")
         else:
             resp_body = b""
 
@@ -937,7 +1110,7 @@ class PicoCuClient:
         return (self._token,) if self._token else ()
 
     def _build_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        headers: Dict[str, str] = {"User-Agent": "PicoCU-MCP/0.4.0"}
+        headers: Dict[str, str] = {"User-Agent": "PicoCU-MCP/0.6.4"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         if extra:
@@ -1016,15 +1189,15 @@ class PicoCuClient:
         server_error_code: Optional[str] = None
         if parsed:
             raw_err = str(parsed.get("error") or parsed.get("detail") or parsed.get("message") or "")
-            if parsed.get("errorCode"):
-                server_error_code = str(parsed["errorCode"])
+            if isinstance(parsed.get("errorCode"), str) and re.fullmatch(r"[A-Z][A-Z0-9_]{0,79}", parsed["errorCode"]):
+                server_error_code = parsed["errorCode"]
             if parsed.get("ruleId") and str(parsed["ruleId"]) not in raw_err:
                 raw_err = f"{raw_err} (ruleId={parsed['ruleId']})".strip()
             if parsed.get("failedStep") is not None and "failedStep=" not in raw_err:
                 raw_err = f"{raw_err} (failedStep={parsed['failedStep']}, completedSteps={parsed.get('completedSteps')})".strip()
         if not raw_err and res.body:
-            raw_err = res.body.decode("utf-8", errors="replace").strip()[:400]
-        raw_err = redact_secrets(raw_err, secrets)
+            raw_err = f"HTTP {res.status} ({method} {path})"
+        raw_err = redact_secrets(raw_err, secrets)[:512]
 
         if res.status == 401:
             raise PicoCuAuthError(
@@ -1146,11 +1319,47 @@ class PicoCuClient:
         self._raise_for_status(res, "GET", "/v1/ping")
         parsed = self._decode_json_body(res.body)
         if parsed is not None:
-            return parsed
+            return _redact_diagnostics(parsed, self._secrets())
         return {"ok": True, "text": redact_secrets(res.body.decode("utf-8", errors="replace"), self._secrets())}
 
-    def health(self) -> Dict[str, Any]:
-        return self._request_json("GET", "/v1/health")
+    def _run_local_cli(self, serial: str, args: List[str], timeout: float) -> subprocess.CompletedProcess:
+        cli = Path(__file__).resolve().parents[1] / "bin" / "pico-cu"
+        env = os.environ.copy()
+        if self._token:
+            env["PICOCU_TOKEN"] = self._token
+        cmd = [sys.executable, "-B", str(cli), "--target", "local", "--serial", serial, "--transport", "adb"]
+        return subprocess.run(
+            cmd + args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=env, timeout=timeout, check=False,
+        )
+
+    def health(self, *, target: Optional[str] = None, serial: Optional[str] = None) -> Dict[str, Any]:
+        if target is None and serial is None:
+            health = diagnose_health(self._request_json("GET", "/v1/health"))
+            return _redact_diagnostics(health, self._secrets())
+        if target != "local" or not _valid_adb_serial(serial):
+            raise PicoCuValidationError("Local health requires target=local and a valid ADB serial", code="INVALID_ARGUMENT")
+        try:
+            proc = self._run_local_cli(serial, ["health"], max(120.0, self.timeout))
+            if proc.returncode not in (0, 1):
+                error = _cli_error(proc.stderr)
+                details = _cli_bridge_details(error.get("bridge"), health=True)
+                if details and error["errorCode"] in BRIDGE_ERRORS:
+                    raise LocalHealthError(error["errorCode"], details)
+                raise PicoCuBridgeError("Local health check failed. Check ADB and authorization.", code="BRIDGE_FAILED")
+            health = decode_envelope(proc.stdout)
+            if not isinstance(health, dict) or not isinstance(health.get("ok"), bool):
+                raise ValueError
+            if proc.returncode == 1:
+                health["ok"] = False
+            details = _cli_bridge_details(health.pop("bridge", None), health=True)
+            if details:
+                health["bridge"] = details
+            return _redact_diagnostics(diagnose_health(health), (self._token, serial))
+        except subprocess.TimeoutExpired:
+            raise PicoCuTimeoutError("Local health check timed out", code="TIMEOUT") from None
+        except (OSError, ValueError):
+            raise PicoCuBridgeError("Invalid local health response", code="BRIDGE_INVALID_RESPONSE") from None
 
     def windows(self) -> Dict[str, Any]:
         return self._request_json("GET", "/v1/windows")
@@ -1223,6 +1432,34 @@ class PicoCuClient:
             "tree": text,
         }
 
+    def _native_screenshot(
+        self, serial: str, width: int, cleanup: bool, timeout: Optional[float],
+    ) -> ScreenshotResult:
+        # Use the same ADB checks, trigger, stability probe and optional cleanup as the CLI.
+        deadline = max(120.0, self.timeout) if timeout is None else _parse_positive_float(timeout, "timeout")
+        try:
+            with tempfile.TemporaryDirectory(prefix="picocu-xr-") as tmp:
+                output = Path(tmp) / "capture"
+                args = ["shot", "--mode", "pico-xr", "--max-width", str(width), "-o", str(output)]
+                if cleanup:
+                    args.append("--cleanup")
+                proc = self._run_local_cli(serial, args, deadline)
+                if proc.returncode:
+                    error = _cli_error(proc.stderr)
+                    raise NativeScreenshotError(
+                        error.get("errorCode", "PICO_XR_REQUEST_FAILED"), _cli_bridge_details(error.get("bridge")),
+                    )
+                meta = decode_envelope(proc.stdout)
+                with output.open("rb") as stream:
+                    data = stream.read(self.max_screenshot_bytes + 1)
+                if len(data) > self.max_screenshot_bytes:
+                    raise NativeScreenshotError("RESPONSE_TOO_LARGE")
+                return _native_result(meta, data, width)
+        except subprocess.TimeoutExpired:
+            raise NativeScreenshotError("PICO_XR_FILE_TIMEOUT") from None
+        except (OSError, ValueError):
+            raise NativeScreenshotError("PICO_XR_PULL_FAILED") from None
+
     def screenshot(
         self,
         *,
@@ -1230,14 +1467,31 @@ class PicoCuClient:
         window_id: Optional[int] = None,
         pkg: Optional[str] = None,
         display_id: Optional[int] = None,
-        fmt: str = "png",
+        fmt: Optional[str] = None,
         quality: Optional[int] = None,
         max_width: Optional[int] = DEFAULT_SCREENSHOT_MAX_WIDTH,
         diff: Optional[bool] = None,
         session: Optional[str] = None,
         zoom: Optional[str] = None,
         timeout: Optional[float] = None,
+        target: Optional[str] = None,
+        serial: Optional[str] = None,
+        cleanup: Optional[bool] = None,
     ) -> ScreenshotResult:
+        if mode == "pico-xr":
+            if target != "local" or not _valid_adb_serial(serial):
+                raise PicoCuValidationError("pico-xr requires target=local and a valid ADB serial", code="INVALID_ARGUMENT")
+            if any(value is not None for value in (window_id, pkg, display_id, fmt, quality, diff, session, zoom)):
+                raise PicoCuValidationError("HTTP screenshot options conflict with pico-xr", code="INVALID_ARGUMENT")
+            if cleanup is not None and not isinstance(cleanup, bool):
+                raise PicoCuValidationError("cleanup must be a boolean", code="INVALID_ARGUMENT")
+            width = DEFAULT_SCREENSHOT_MAX_WIDTH if max_width is None else max_width
+            if type(width) is not int or not 0 <= width <= 65535:
+                raise PicoCuValidationError("pico-xr maxWidth must be 0..65535", code="INVALID_ARGUMENT")
+            return self._native_screenshot(serial, width, bool(cleanup), timeout)
+        if mode not in ("auto", "window", "display") or any(v is not None for v in (target, serial, cleanup)):
+            raise PicoCuValidationError("Invalid HTTP screenshot mode or native parameters", code="INVALID_ARGUMENT")
+        fmt = "png" if fmt is None else fmt
         norm_zoom = parse_zoom_region(zoom) if zoom is not None else None
         effective_max_width: Optional[int]
         if max_width is None:

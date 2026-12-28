@@ -2,20 +2,20 @@
 
 目标仓库：`Lethewind/picocu`。本文用于从私有开发仓库整理出可公开的首个版本。技术门禁引用 [ARCHITECTURE.md](ARCHITECTURE.md)、[COPILOT_DESIGN.md](COPILOT_DESIGN.md) 和 [SECURITY.md](SECURITY.md)。
 
-## 1. 当前结论
+## 1. v0.6.4 离线预检范围
 
-**v0.5.0 公开基线已清零 OS-01 至 OS-08 阻断项**（历史基线 `856b7fa` 核查项与整改状态如下）：
+当前交付为本地调试预览。表中列出原始问题和本版检查入口。下方复选框供每次正式发布时逐项签核，历史规划按实际实现复核。
 
-| 编号 | 阻断项 | 历史证据 | 完成标准 | v0.5.0 状态 |
-|---|---|---|---|---|
-| OS-01 | 没有许可证文件 | 仓库根目录 | 加入 MIT `LICENSE` | 已完成（MIT `LICENSE`） |
-| OS-02 | CLI 默认路径含个人主目录 | `bin/pico-cu` 中 3 处默认配置 | 改用 `Path.home()` 或 XDG 配置目录 | 已完成（`PICOCU_CONFIG_DIR` / XDG / `Path.home()`） |
-| OS-03 | 默认流程依赖作者自用的 SSH 主机别名、Windows 路径和模拟器端口 | `bin/pico-cu`、`README.md` | 默认直连本机 ADB 或 LAN；中继改为可选配置 | 已完成（默认直连本机 ADB/LAN，中继改为可选 `PICOCU_RELAY_HOST`） |
-| OS-04 | 提交历史使用内部企业邮箱 | 私有仓库历史提交 | 公开历史只使用公开邮箱或 GitHub noreply | 已完成（`git archive` 干净导出，无私有历史） |
-| OS-05 | 测试含私网地址样例，代码含设备代号 | `tests/test_cli.py`、单元测试、CLI | 改用文档保留网段；设备代号确认可公开或改为配置 | 已完成（RFC 5737 样例 + 能力探测 + 精确白名单） |
-| OS-06 | v0.2.0 有 4 个 P0 安全问题 | [SECURITY.md §2](SECURITY.md#2-v020-源码评审结论) | v0.2.1+ 修复且用例通过 | 已完成（双轮安全加固 + 全量单测通过） |
-| OS-07 | 没有第三方声明；打包规则排除了依赖的许可证文件 | `app/build.gradle` | 生成 `THIRD_PARTY_NOTICES.md` 并随发布提供 | 已完成（`THIRD_PARTY_NOTICES.md`） |
-| OS-08 | `.gitignore` 未覆盖签名文件、凭证和诊断产物 | `.gitignore` | 补充 §3.4 的规则 | 已完成（完整 `.gitignore`） |
+| 编号 | 核对事项 | v0.6.4 证据与后续条件 |
+|---|---|---|
+| OS-01 | 许可证 | [MIT](../LICENSE)，权属与素材授权由发布者确认 |
+| OS-02 | 私人路径 | [CLI](CLI.md) 按系统目录或环境覆盖解析配置 |
+| OS-03 | 传输通用化 | 本地 ADB 默认，LAN 和 Windows 中继显式选择，模拟器由 ADB 选择 |
+| OS-04 | 作者与历史 | 发布范围检查作者、提交者、说明、标签与文件。旧私有历史须按第 3.5 节隔离 |
+| OS-05 | 地址与设备代号 | 通用示例采用文档网段。网络边界测试逐路径登记，设备按指定序列号、厂商和能力探测 |
+| OS-06 | 历史安全问题 | [安全评审与当前限制](SECURITY.md)。检查回环鉴权、来源检查、安装策略和发现签名。设备及传输安全门禁另验 |
+| OS-07 | 依赖声明 | [第三方声明](../THIRD_PARTY_NOTICES.md) 和 APK 内 licenses 目录，Gradle 合并同名声明 |
+| OS-08 | 忽略规则 | [.gitignore](../.gitignore) 与开源回归测试覆盖凭据、签名和采集产物 |
 
 公开包名 `dev.lethewind.*` 和仓库名 `Lethewind/*` 属于预期标识，不算泄露。
 
@@ -74,6 +74,16 @@
 
 ### 3.4 执行方式
 
+在仓库根目录运行标准库脚本。默认扫描已跟踪、未忽略的新增文件和暂存内容，检查许可证、版本、忽略规则、双语 README、文档链接及 Wrapper 摘要。传入拟发布的 Git 范围可加查作者、提交者、提交说明、变动文件和本地标签。本版要求 Git 作者与提交者使用 GitHub noreply 身份。扫描还覆盖无引号的环境变量赋值、ADB 命令参数与含凭据的文件名。检查干净导出仓库的完整历史时使用 `--history HEAD`。`--artifact` 可以重复指定，ZIP、JAR、AAR、APK 会展开检查，DEX 读取字符串表，`SHA256SUMS.txt` 必须与同目录文件实算结果相符。
+
+```bash
+python3 -B tools/oss_preflight.py
+python3 -B tools/oss_preflight.py --history main..HEAD --artifact app/build/outputs/apk/debug/app-debug.apk
+python3 -B tools/oss_preflight.py --gradle-cache "$HOME/.gradle/caches/modules-2/files-2.1"
+```
+
+退出码 0 表示通过，1 表示发现待处理项，2 表示检查未完成。日志输出规则号、文件相对路径 SHA-256 的前十位及行号。使用 `--denylist` 或 `PRIVATE_DENYLIST` 加载仓库外每行一个的私有词表。复核 [精确白名单](../tools/oss_allowlist.tsv) 中每条记录的规则、文件、逐字值、理由和初筛人。白名单文件自身只接受已登记的同一字面量。独立人工复核仍是发布条件。下列命令是发布前补充检查。
+
 ```bash
 # 工作区：输出为空才算通过；PRIVATE_DENYLIST 指向仓库外文件
 rg -n --hidden -P -f "$RULE_FILE" -g '!.git' .
@@ -120,11 +130,11 @@ diagnostics/
 
 不要只改最新文件后公开原仓库；旧提交中的路径和邮箱仍可读取。发现真实凭证时，先撤销凭证，再清理内容。
 
-## 4. 公开仓库结构
+## 4. 公开仓库目标结构
 
 ```text
 app/                       端侧应用
-debugbridge/               v0.4 起，debug 诊断库
+debugbridge/               独立诊断库规划，当前客户端在 app/ 内
 bin/                       CLI
 mcp/                       MCP Server
 qa/                        QA 套件
@@ -216,7 +226,7 @@ THIRD_PARTY_NOTICES.md
 | v0.2.1 | LAN 控制、装包、控件树、QA 报告 |
 | v0.3 | 增加指示条、急停、敏感屏蔽、悬浮球 |
 | v0.4 | 增加签名绑定和 DebugBridge |
-| v0.5 / v1.0 | 增加配对码和 TLS |
+| 后续版本 | 配对码和 TLS 实现并验证后再展示 |
 
 ## 7. CI 与供应链
 
@@ -237,6 +247,8 @@ python3 -m unittest discover -s tests -v
 - [ ] Debug 与 Release 使用不同证书，公开 Release 证书 SHA-256。
 - [ ] 发布 APK 不可调试，不含测试入口、源码路径和 DebugBridge 实现。
 - [ ] 生成 SBOM、SHA-256 校验文件和构建来源证明。
+
+v0.6.4 的摘要基线见 [dependencies.sha256](../gradle/dependencies.sha256)。构建后通过 `--gradle-cache` 逐项校验实际缓存 JAR，包括插件、运行时与测试依赖。原生 Gradle 全量元数据校验、独立来源验证、Release 密钥和构建证明仍须在发布环境复核。
 
 ## 8. 发版门禁
 

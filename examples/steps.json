@@ -1,30 +1,5 @@
 {
-  "stopOnError": true,
-  "observe": true,
   "steps": [
-    {
-      "action": "click",
-      "query": {
-        "pkg": "com.example.spatialapp",
-        "desc": "Search"
-      }
-    },
-    {
-      "action": "set_text",
-      "query": {
-        "pkg": "com.example.spatialapp",
-        "viewId": "et_query"
-      },
-      "text": "Spatial Computing",
-      "submit": true
-    },
-    {
-      "action": "wait",
-      "query": {
-        "pkg": "com.example.spatialapp",
-        "textContains": "Spatial Computing"
-      },
-      "timeoutMs": 4000
-    }
+    {"action": "wait", "durationMs": 200}
   ]
 }

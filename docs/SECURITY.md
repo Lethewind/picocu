@@ -1,4 +1,13 @@
-# PicoCU 安全设计
+# PicoCU v0.6.4 安全设计与验收
+
+## 当前实现与风险
+
+- `LocalHttpServer` 在回环和 LAN 对除 `GET /v1/ping` 以外的请求检查 Bearer 凭据，检查 Host、Origin、Referer，非流式非空正文要求 `application/json`。每个监听器最多 16 个并发连接，单地址最多 8 个，读头时限 5 秒，总长上限 32 KiB。单地址在一分钟窗口内累计 10 次鉴权失败，接下来 60 秒受保护请求返回 `429 AUTH_RATE_LIMITED`。管理和远程恢复接口限已鉴权回环，头显本机界面也能恢复急停。
+- `LanAuthManager` 默认禁用 LAN。启用后使用明文 HTTP 和共享凭据。发现应答使用 HMAC，CLI 只缓存唯一已认证的发现结果。缓存用于后续连接，显式主机地址由操作者确认，仍需隔离可信网络。每客户端配对、TLS 和独立撤销属于后续目标。当前用轮换设备凭据和清理主机配置撤销访问。
+- `InstallGuard` 首装和自动确认限制 `dev.lethewind.*`，升级要求安装包与已装应用签名集合一致。首装允许列表按包名前缀判断。发布前需另行核验来源和证书。安装回调校验随机动作和安装会话编号，API 32 使用签名权限，API 33+ 使用非导出接收器。
+- 控制台、配置响应和 CLI 的凭据预览统一使用 SHA-256 摘要前 8 位。复制时标记敏感剪贴板。控制台防录屏可手动开启。
+- `SensitiveScreenGuard`、急停和预览确认覆盖无障碍控制与助手。系统原生 XR 截屏使用系统工具栏与相册，用户应检查取景范围及残留文件。主机传输与错误字段见 [MCP.md](MCP.md)。安全问题请按[报告流程](../SECURITY.md)私下联系。
+- 以下章节记录历史评审、目标架构与验收矩阵。原计划中的版本里程碑保留作追踪依据。第 2 节风险评级对应当时的源码，当前行为以上述实现及回归测试为准。
 
 本文给出 v0.2.0 的源码评审结论、威胁模型、纵深防御，以及到 v1.0 的实现规范和验收用例。整体架构见 [ARCHITECTURE.md](ARCHITECTURE.md)，端侧护栏细节见 [COPILOT_DESIGN.md](COPILOT_DESIGN.md)。
 
@@ -29,7 +38,7 @@
 | S-01 | **P0** | 回环端口无鉴权。头显内任何有联网权限的应用都能读树、截图、操作，并从 `/v1/lan/config` 取得 LAN Token | `LocalHttpServer.kt:208`、`PicoAccessibilityService.kt:225` | v0.2.1 |
 | S-02 | **P0** | 不检查 `Origin`、`Host` 和 `Content-Type`。头显浏览器中的网页可能向回环端口发送操作请求；若配合 DNS 重绑定，还可能读取响应 | `LocalHttpServer.kt:277`、`PicoAccessibilityService.kt:350` | v0.2.1 |
 | S-03 | **P0** | 包名白名单可绕过：用 `autoConfirm=false` 上传任意包，再通过 `/v1/action` 点击“安装” | `ApkInstaller.kt:195`、`ActionExecutor.kt:115` | v0.2.1 |
-| S-04 | **P0** | 发现响应没有身份证明，CLI 选用排序后的第一台设备，并向它发送明文 Token。局域网攻击者伪造响应即可取得 Token | `bin/pico-cu:448`、`bin/pico-cu:680` | v0.2.1 缓解，v0.5 根治 |
+| S-04 | **P0** | 发现响应没有身份证明，CLI 选用排序后的第一台设备，并向它发送明文 Token。局域网攻击者伪造响应即可取得 Token | `bin/pico-cu:448`、`bin/pico-cu:680` | 发现签名已落地，配对待实现 |
 | S-05 | P1 | 自动确认未绑定安装会话。包名含 `packageinstaller` 的窗口都算安装器，且“允许”“继续”“确定”都可被点击，可能误点其他安装或授权请求 | `ApkInstaller.kt:86`、`ApkInstaller.kt:353` | v0.2.1 |
 | S-06 | P1 | LAN 可以调用 `/v1/lan/rotate` 并在响应中取得新 Token。持有泄露 Token 的人能把合法用户踢出 | `PicoAccessibilityService.kt:253` | v0.2.1 |
 | S-07 | P1 | API 32 上动态广播接收器默认导出，动作名可预测。其他应用可伪造安装状态，并让 PicoCU 启动其提供的 Intent | `ApkInstaller.kt:255` | v0.2.1 |
@@ -112,7 +121,7 @@ flowchart LR
 
 私网地址校验只减少暴露面，不代表对端可信。它不能替代认证与加密。
 
-### 4.1 v0.2.1 必做的补丁
+### 4.1 历史修复目标与设计方案
 
 1. **本机通道（S-01）**：改用抽象域套接字，通过 `LocalSocket.getPeerCredentials()` 只接受 UID `0` 和 `2000`。ADB 调用使用 `localabstract` 转发。若真机不支持，则保留回环 TCP，并强制独立的本机 Token；该 Token 由 ADB 引导取得，不能从未鉴权接口读取。
 2. **来源检查（S-02）**：出现 `Origin` 或 `Sec-Fetch-Site` 请求头即返回 `403`；`Host` 只接受 `localhost` 或 IP 字面量，拒绝域名；带 JSON 正文的请求必须是 `application/json`。不返回任何 CORS 允许头。
@@ -124,12 +133,12 @@ flowchart LR
    proof = HMAC-SHA256(token, "picocu-ping-v1" || nonce || serverIp || serverPort)
    ```
 
-   端侧用该连接的本地地址与端口计算，CLI 用自己连接的目标地址校验。证明不正确则不发送 Token。出现多台设备时要求用户指定，不能自动取第一台。此措施阻止简单冒充，但明文 HTTP 仍可被监听或转发，完整解决依赖 v0.5。
+   端侧用该连接的本地地址与端口计算，CLI 用自己连接的目标地址校验。证明不正确则不发送 Token。出现多台设备时要求用户指定，不能自动取第一台。此措施阻止简单冒充，但明文 HTTP 仍可被监听或转发，完整解决依赖配对和 TLS。
 5. **Token 轮换（S-06）**：`/v1/lan/rotate` 仅限本机通道，LAN 返回 `403 LOOPBACK_ONLY`。
 6. **广播接收器（S-07）**：API 32 上改用清单中 `exported=false` 的接收器；校验 `EXTRA_SESSION_ID` 与随机 nonce。
 7. **资源限制（S-10）**：全局最多 32 个连接，单 IP 最多 8 个；请求头总时限 5 秒、总长 32 KiB；每 IP 每分钟最多 10 次鉴权失败，之后返回 `429` 60 秒；同时只允许一个上传。
 8. **凭证展示（S-13）**：界面只显示凭证哈希的前 8 位；复制时设置 `ClipDescription.EXTRA_IS_SENSITIVE`；凭证页面使用 `FLAG_SECURE`。
-9. **默认值**：公开构建首次启动时 LAN 关闭。现有 `DEFAULT_LAN_ENABLED = true` 需要修改。
+9. **默认值**：公开构建首次启动时 LAN 关闭。v0.6.4 已设置 `DEFAULT_LAN_ENABLED = false`。
 
 ## 5. APK 签名绑定
 

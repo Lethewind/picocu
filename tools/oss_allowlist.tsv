@@ -1,0 +1,50 @@
+# Rule	Exact path	Exact literals (space separated)	Purpose	Preflight reviewer
+PII-03	README.md	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	README.zh-CN.md	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/AndroidManifest.xml	0.0.0.0 127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/DebugBridgeClient.kt	10.0.0.0 169.254.0.0 172.16.0.0 192.168.0.0	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/LanAuthManager.kt	10.0.0.0 127.0.0.0 172.16.0.0 192.168.0.0	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/LanDiscoveryServer.kt	0.0.0.0 127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/LocalHttpServer.kt	0.0.0.0 127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/PicoAccessibilityService.kt	0.0.0.0 127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/main/java/dev/lethewind/picocu/copilot/BackendUrlPolicy.kt	0.0.0.0 169.254.0.0 255.255.255.255	Local listeners, network boundaries and documentation addresses	Codex
+PII-05	app/src/main/java/dev/lethewind/picocu/ui/ConsoleView.kt	ConsoleSection.LAN	Kotlin enum member	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/DebugBridgeTest.kt	10.0.0.0 172.16.0.0 192.168.0.0	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/LanAuthManagerTest.kt	10.0.0.0 10.255.255.255 100.64.0.1 11.0.0.1 127.0.0.1 127.10.20.30 169.254.1.1 172.15.255.255 172.16.0.0 172.31.255.255 172.32.0.1 192.0.2.1 192.167.1.1 192.168.0.0 192.168.255.255 192.169.1.1 203.0.113.8 9.255.255.255	RFC1918, loopback and adjacent allow/deny test vectors	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/LanDiscoveryServerTest.kt	127.0.0.1 192.0.2.10 192.0.2.11 192.0.2.22 192.0.2.99	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/LocalHttpServerTest.kt	127.0.0.1 192.168.0.0 203.0.113.8	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/ServiceLifecycleTest.kt	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/SpatialConsoleRedesignTest.kt	10.0.0.0 169.254.0.0 172.16.0.0 172.31.255.255 172.32.0.1 192.168.0.0 198.51.100.10 203.0.113.8	RFC1918, loopback and adjacent allow/deny test vectors	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/V04HardeningTest.kt	127.0.0.1 203.0.113.34 203.0.113.8	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/V04IntegrationContractTest.kt	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/V05FeaturesTest.kt	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/V05IntegrationTest.kt	127.0.0.1 192.168.0.0	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	app/src/test/java/dev/lethewind/picocu/copilot/CopilotEngineTest.kt	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	bin/pico-copilot-bridge	0.0.0.0 127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	bin/pico-cu	0.0.0.0 127.0.0.1 255.255.255.255	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	bin/pico-qa	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	docs/MCP.md	0.0.0.0 127.0.0.1 192.0.2.10	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	docs/QA.md	127.0.0.1 192.0.2.10	Local listeners, network boundaries and documentation addresses	Codex
+SEC-05	gradle/dependencies.sha256	3b8a25775a69158b5ad2b1d17a80a88dc7b40a352a73eb27d06c612a7ce68e98 66fdef91e9739348df7a096aa384a5685f4e875584cce89386a7a47251c4d8e9 7b0f19724082cbfcbc66e5abea2b9bc92cf08a1ea11e191933ed43801eb3cd05 7b7c445880cef94dc464f4733da1b33b94bee78805041ea08ae06e8507e4620e 8e495b634469d64fb8acfa3495a065cbacc8a0fff55ce1e31007be4c16dc57d3 bd8250210584cb659847dce9cda660f8e9906e5def7fbebcea93dc6dcb6a88a3 c2cb206d27017c7d1bf5ff179787397543d13748dbabb0d7237e1585e0b29044 cc67fb686cbc10a252aca9395df3cef64345b02cf2c12cb9a8f032e8b8953490 d0a11912936c8801f1773a47e8fc51835a6ab568d73e4e1d188281955a7f575b d1d75aa01dffbb4d1c520e67e4c4e7f5f6174718e7cb4632412503f2f0e604fa d3c94e9d829bba6e0c4cd3ae478a40846dd49d5475d6707877be853976afe416 d4f7ee71da708af4719dceb6d3200c8f9dc5146ea1a812cb628ed53c64196f96 f5b6f5fdf64ec7ae5716816e9e77baa9eda6ae76291ca17b38fe4241e99aad3c	Pinned Gradle distribution, wrapper or dependency digests	Codex
+SEC-05	gradle/wrapper/gradle-wrapper.properties	21bd5da2de49b642904077f38c0efdc7778e92b3ed0889392dca61b97e389607	Pinned Gradle distribution, wrapper or dependency digests	Codex
+PII-03	mcp/client.py	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	mcp/picocu_mcp.py	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	tests/test_cli.py	127.0.0.1 192.0.2.1 192.0.2.22 192.0.2.66 192.0.2.67 192.0.2.68 192.0.2.98 192.0.2.99 198.51.100.100 198.51.100.20 198.51.100.50 198.51.100.99 203.0.113.77	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	tests/test_copilot_bridge.py	0.0.0.0 10.0.0.0 127.0.0.1 169.254.0.0 172.16.0.0 192.168.0.0 198.51.100.34 203.0.113.8	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	tests/test_mcp.py	127.0.0.1 192.0.2.2 198.51.100.10	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	tests/test_qa.py	127.0.0.1 192.0.2.10 198.51.100.10	Local listeners, network boundaries and documentation addresses	Codex
+PII-03	tests/test_v05_features.py	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
+SEC-05	app-debug.apk!/classes.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-v0.6.4-debug.apk!/classes.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+PII-05	app-debug.apk!/classes.dex	kotlin.coroutines.jvm.internal kotlin.jvm.internal kotlin.reflect.jvm.internal kotlinx.coroutines.debug.internal kotlinx.coroutines.flow.internal kotlinx.coroutines.internal kotlinx.coroutines.test.internal kotlinx.serialization.internal kotlinx.serialization.json.internal	Kotlin package names in the DEX string table	Codex
+PII-05	PicoCU-v0.6.4-debug.apk!/classes.dex	kotlin.coroutines.jvm.internal kotlin.jvm.internal kotlin.reflect.jvm.internal kotlinx.coroutines.debug.internal kotlinx.coroutines.flow.internal kotlinx.coroutines.internal kotlinx.coroutines.test.internal kotlinx.serialization.internal kotlinx.serialization.json.internal	Kotlin package names in the DEX string table	Codex
+SEC-05	app-debug.apk!/classes3.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-v0.6.4-debug.apk!/classes3.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+PII-03	app-debug.apk!/classes3.dex	0.0.0.0 127.0.0.1	Android loopback and wildcard listeners	Codex
+PII-03	PicoCU-v0.6.4-debug.apk!/classes3.dex	0.0.0.0 127.0.0.1	Android loopback and wildcard listeners	Codex
+SEC-05	app-debug.apk!/classes4.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-v0.6.4-debug.apk!/classes4.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	app-debug.apk!/classes5.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-v0.6.4-debug.apk!/classes5.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+PII-05	app-debug.apk!/META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory	kotlinx.coroutines.internal	Kotlin coroutine service provider file	Codex
+PII-05	PicoCU-v0.6.4-debug.apk!/META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory	kotlinx.coroutines.internal	Kotlin coroutine service provider file	Codex

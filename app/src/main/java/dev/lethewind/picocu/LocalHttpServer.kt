@@ -106,6 +106,7 @@ data class HttpResponse(
             408 -> "Request Timeout"
             409 -> "Conflict"
             413 -> "Payload Too Large"
+            415 -> "Unsupported Media Type"
             423 -> "Locked"
             429 -> "Too Many Requests"
             500 -> "Internal Server Error"
@@ -113,6 +114,38 @@ data class HttpResponse(
             504 -> "Gateway Timeout"
             else -> "Status $status"
         }
+    }
+}
+
+/** Bound failure tracking per listener. Use monotonic time and never retain a credential. */
+internal class AuthFailureLimit {
+    private data class Window(var failures: Int, var expiresAt: Long)
+    private val windows = LinkedHashMap<String, Window>()
+
+    @Synchronized
+    fun blocked(peer: String, now: Long): Boolean {
+        val window = windows[peer] ?: return false
+        if (now >= window.expiresAt) {
+            windows.remove(peer)
+            return false
+        }
+        return window.failures >= MAX_FAILURES
+    }
+
+    @Synchronized
+    fun record(peer: String, now: Long) {
+        val window = windows[peer]
+        if (window == null || now >= window.expiresAt) {
+            if (windows.size >= 256) windows.remove(windows.keys.first())
+            windows[peer] = Window(1, now + MINUTE_MS)
+        } else if (++window.failures == MAX_FAILURES) {
+            window.expiresAt = now + MINUTE_MS
+        }
+    }
+
+    private companion object {
+        const val MAX_FAILURES = 10
+        const val MINUTE_MS = 60_000L
     }
 }
 
@@ -146,6 +179,21 @@ class LocalHttpServer(
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
     private val connectionSemaphore = Semaphore(maxConcurrentConnections.coerceAtLeast(1), true)
+    private val peerConnections = mutableMapOf<InetAddress, Int>()
+    private val authLimit = AuthFailureLimit()
+
+    private fun acquireConnection(peer: InetAddress): Boolean = synchronized(peerConnections) {
+        val count = peerConnections[peer] ?: 0
+        if (count >= 8 || !connectionSemaphore.tryAcquire()) return false
+        peerConnections[peer] = count + 1
+        true
+    }
+
+    private fun releaseConnection(peer: InetAddress) = synchronized(peerConnections) {
+        val remaining = peerConnections.getValue(peer) - 1
+        if (remaining == 0) peerConnections.remove(peer) else peerConnections[peer] = remaining
+        connectionSemaphore.release()
+    }
 
     private val enforceAuth: Boolean
         get() = allowLan || authValidator != null
@@ -210,7 +258,8 @@ class LocalHttpServer(
                             continue
                         }
 
-                        if (!connectionSemaphore.tryAcquire()) {
+                        val peer = client.inetAddress
+                        if (!acquireConnection(peer)) {
                             // Reject immediately when at max concurrency without spawning unbounded coroutines
                             runCatching {
                                 client.soTimeout = REJECT_SOCKET_TIMEOUT_MS
@@ -233,13 +282,13 @@ class LocalHttpServer(
                                     handleClient(client)
                                 } catch (t: Throwable) {
                                     logger("Client handler error", t)
-                                } finally {
-                                    runCatching { client.close() }
-                                    connectionSemaphore.release()
                                 }
+                            }.invokeOnCompletion {
+                                runCatching { client.close() }
+                                releaseConnection(peer)
                             }
                         } catch (t: Throwable) {
-                            connectionSemaphore.release()
+                            releaseConnection(peer)
                             runCatching { client.close() }
                             logger("Failed to launch client coroutine", t)
                         }
@@ -331,8 +380,18 @@ class LocalHttpServer(
 
                 // Enforce Bearer token authentication BEFORE reading any request body
                 if (enforceAuth) {
+                    val peer = remote.hostAddress.orEmpty()
+                    if (authLimit.blocked(peer, System.nanoTime() / 1_000_000)) {
+                        writeResponse(output, HttpResponse.json(
+                            429,
+                            """{"ok":false,"errorCode":"AUTH_RATE_LIMITED","error":"Too many authentication failures"}""",
+                            extraHeaders = mapOf("Retry-After" to "60"),
+                        ))
+                        return
+                    }
                     val authorized = authValidator?.invoke(parsedHead.headers["authorization"]) == true
                     if (!authorized) {
+                        authLimit.record(peer, System.nanoTime() / 1_000_000)
                         writeResponse(
                             output,
                             HttpResponse.json(
@@ -346,6 +405,15 @@ class LocalHttpServer(
                 }
 
                 val isStreaming = parsedHead.method in setOf("POST", "PUT") && parsedHead.path in streamingPaths
+                if (!isStreaming && (parsedHead.headers["content-length"]?.toLongOrNull() ?: 0L) > 0L) {
+                    val mediaType = parsedHead.headers["content-type"]?.substringBefore(';')?.trim()
+                    if (!mediaType.equals("application/json", ignoreCase = true)) {
+                        writeResponse(output, HttpResponse.json(
+                            415, """{"ok":false,"errorCode":"UNSUPPORTED_MEDIA_TYPE","error":"Expected application/json"}""",
+                        ))
+                        return
+                    }
+                }
                 val req = try {
                     if (isStreaming) {
                         s.soTimeout = STREAM_SOCKET_TIMEOUT_MS
@@ -422,14 +490,20 @@ class LocalHttpServer(
 
         val headers = LinkedHashMap<String, String>()
         var headerCount = 0
+        var headerBytes = requestLine.toByteArray().size + 2
         while (true) {
             val line = readLineCrlf(socket, input, deadlineMs) ?: break
             if (line.isEmpty()) break
+            headerBytes += line.toByteArray().size + 2
+            if (headerBytes > 32 * 1024) throw BadRequestException("Headers too large")
             if (++headerCount > MAX_HEADERS) throw BadRequestException("Too many headers")
             val colon = line.indexOf(':')
             if (colon > 0) {
                 val key = line.substring(0, colon).trim().lowercase()
                 val value = line.substring(colon + 1).trim()
+                if (key in headers && key in setOf("host", "authorization", "content-type", "content-length")) {
+                    throw BadRequestException("Duplicate request header")
+                }
                 headers[key] = value
             }
         }

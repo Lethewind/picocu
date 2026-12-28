@@ -161,6 +161,42 @@ class LocalHttpServerTest {
     }
 
     @Test
+    fun authFailureWindowExpiresAndIsolatesPeers() {
+        val limit = AuthFailureLimit()
+        repeat(10) { limit.record("one", it.toLong()) }
+        assertTrue(limit.blocked("one", 60_008L))
+        assertFalse(limit.blocked("two", 60_008L))
+        assertFalse(limit.blocked("one", 60_009L))
+        repeat(9) { limit.record("one", 61_000L) }
+        limit.record("one", 121_001L)
+        assertFalse(limit.blocked("one", 121_002L))
+    }
+
+    @Test
+    fun checksAuthBudgetAndJsonContentTypeBeforeDispatch() {
+        val port = pickFreePort()
+        val server = LocalHttpServer(port, authValidator = { it == "Bearer demo" }) {
+            HttpResponse.json(200, """{"ok":true}""")
+        }
+        server.start()
+        try {
+            val headers = "POST /v1/action HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer demo\r\n"
+            for (mediaType in listOf("", "Content-Type: text/plain\r\n")) {
+                val response = sendRawHttp(port, headers + mediaType + "Content-Length: 2\r\n\r\n")
+                assertTrue(response.startsWith("HTTP/1.1 415 "))
+            }
+            val duplicate = headers + "Content-Length: 0\r\nContent-Length: 0\r\n\r\n"
+            assertTrue(sendRawHttp(port, duplicate).startsWith("HTTP/1.1 400 "))
+            val request = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            repeat(10) { assertTrue(sendRawHttp(port, request).startsWith("HTTP/1.1 401 ")) }
+            assertTrue(sendRawHttp(port, request).startsWith("HTTP/1.1 429 "))
+            assertTrue(sendRawHttp(port, request.replace("health", "ping")).startsWith("HTTP/1.1 200 "))
+        } finally {
+            server.stop()
+        }
+    }
+
+    @Test
     fun rejectsDnsRebindingHostAndCrossSiteOriginOrRefererWith403() = runBlocking {
         val port = pickFreePort()
         val server = LocalHttpServer(port = port, allowLan = false) { _ ->
@@ -173,7 +209,7 @@ class LocalHttpServerTest {
             assertTrue(badHost.startsWith("HTTP/1.1 403 "))
 
             // RFC1918 Host on loopback-only listener must be rejected
-            val lanHostOnLoopback = sendRawHttp(port, "GET /v1/ping HTTP/1.1\r\nHost: 192.168.1.50:$port\r\n\r\n")
+            val lanHostOnLoopback = sendRawHttp(port, "GET /v1/ping HTTP/1.1\r\nHost: 192.168.0.0:$port\r\n\r\n")
             assertTrue(lanHostOnLoopback.startsWith("HTTP/1.1 403 "))
 
             // Missing Host header -> 403
@@ -209,8 +245,8 @@ class LocalHttpServerTest {
         }
 
         // Static validation checks for LAN Host literals
-        assertNull(LocalHttpServer.validateRequestSecurityHeaders(mapOf("host" to "192.168.1.20:18768"), allowLan = true))
-        assertNotNull(LocalHttpServer.validateRequestSecurityHeaders(mapOf("host" to "8.8.8.8:18768"), allowLan = true))
+        assertNull(LocalHttpServer.validateRequestSecurityHeaders(mapOf("host" to "192.168.0.0:18768"), allowLan = true))
+        assertNotNull(LocalHttpServer.validateRequestSecurityHeaders(mapOf("host" to "203.0.113.8:18768"), allowLan = true))
         assertNotNull(LocalHttpServer.validateRequestSecurityHeaders(mapOf("host" to "rebind.test:18768"), allowLan = true))
     }
 
@@ -329,7 +365,7 @@ class LocalHttpServerTest {
             assertNull("Expected loopback allowed for $method $path", RoutePolicy.checkAccess(loopbackReq))
 
             // Non-loopback remoteAddress must also be rejected even if fromLan is false
-            val spoofedRemote = HttpRequest(method, path, emptyMap(), emptyMap(), ByteArray(0), fromLan = false, remoteAddress = "192.168.1.50")
+            val spoofedRemote = HttpRequest(method, path, emptyMap(), emptyMap(), ByteArray(0), fromLan = false, remoteAddress = "192.168.0.0")
             val blockedSpoofed = RoutePolicy.checkAccess(spoofedRemote)
             assertNotNull("Expected 403 for non-loopback remoteAddress on $method $path", blockedSpoofed)
             assertEquals(403, blockedSpoofed!!.status)
@@ -383,7 +419,7 @@ class LocalHttpServerTest {
 
             // 3. GET /v1/health with wrong token -> 401
             val badAuthConn = (URL("http://127.0.0.1:$port/v1/health").openConnection() as HttpURLConnection).apply {
-                setRequestProperty("Authorization", "Bearer 0000000000000000000000000000000000000000000000000000000000000000")
+                setRequestProperty("Authorization", "Bearer " + "0".repeat(64))
             }
             assertEquals(401, badAuthConn.responseCode)
 

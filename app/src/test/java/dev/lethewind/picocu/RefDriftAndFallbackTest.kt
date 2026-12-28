@@ -21,6 +21,12 @@ class RefDriftAndFallbackTest {
         val id: String? = null,
         val kids: MutableList<FakeNode> = mutableListOf(),
         var alive: Boolean = true,
+        val shown: Boolean = true,
+        val emptyBounds: Boolean = false,
+        val canClick: Boolean = true,
+        val canLongClick: Boolean = false,
+        val hint: String? = null,
+        val passwordField: Boolean = false,
     ) : AccessibilityNodeInfo() {
         var clicks = 0
         override fun refresh() = alive
@@ -28,7 +34,7 @@ class RefDriftAndFallbackTest {
         override fun getClassName(): CharSequence = "android.widget.TextView"
         override fun getText(): CharSequence? = label
         override fun getContentDescription(): CharSequence? = null
-        override fun getHintText(): CharSequence? = null
+        override fun getHintText(): CharSequence? = hint
         override fun getViewIdResourceName(): String? = id
         override fun getChildCount() = kids.size
         override fun getChild(index: Int): AccessibilityNodeInfo = kids[index]
@@ -37,14 +43,17 @@ class RefDriftAndFallbackTest {
         override fun getInputType() = 0
         override fun getActionList(): List<AccessibilityAction> = emptyList()
         override fun getBoundsInScreen(outBounds: Rect) {
-            outBounds.left = 0; outBounds.top = 0; outBounds.right = 100; outBounds.bottom = 100
+            outBounds.left = 0
+            outBounds.top = 0
+            outBounds.right = if (emptyBounds) 0 else 100
+            outBounds.bottom = if (emptyBounds) 0 else 100
         }
         override fun performAction(action: Int): Boolean = false.also { clicks++ }
-        override fun isVisibleToUser() = true
-        override fun isPassword() = false
+        override fun isVisibleToUser() = shown
+        override fun isPassword() = passwordField
         override fun isEditable() = false
-        override fun isClickable() = true
-        override fun isLongClickable() = false
+        override fun isClickable() = canClick
+        override fun isLongClickable() = canLongClick
         override fun isScrollable() = false
         override fun isCheckable() = false
         override fun isChecked() = false
@@ -61,6 +70,76 @@ class RefDriftAndFallbackTest {
     }
 
     private val allow = mapOf<Int, GuardVerdict>(5 to GuardVerdict.Allow)
+
+    @Test
+    fun hiddenSpatialContainersPromoteVisibleControlsAndKeepRefsUsable() {
+        val button = FakeNode("阅读", "id/read")
+        val hidden = FakeNode("hidden", shown = false, emptyBounds = true, kids = mutableListOf(
+            FakeNode("hidden leaf", shown = false),
+            FakeNode(null, shown = false, kids = mutableListOf(button)),
+            FakeNode(null, canClick = false, canLongClick = true),
+            FakeNode(null, canClick = false, hint = "搜索"),
+            FakeNode(null, canClick = false),
+        ))
+        val service = FakeService(FakeNode("root", emptyBounds = true, kids = mutableListOf(hidden)))
+        val extractor = UiTreeExtractor()
+        for (all in listOf(false, true)) {
+            val tree = extractor.dumpTree(service, allWindows = all, windowVerdicts = allow)
+            val root = tree.windows.single().root!!
+            assertEquals(5, tree.totalNodes)
+            assertEquals("阅读", root.children.first().text)
+            val compact = UiTreeExtractor.formatCompactTree(tree)
+            assertTrue(compact.contains("阅读"))
+            assertTrue(compact.contains("longClick"))
+            assertTrue(compact.contains("搜索"))
+            assertFalse(compact.contains("hidden"))
+            assertSame(button, extractor.resolveRef(root.children.first().ref, tree.snapshotId)?.node)
+            assertSame(button, extractor.findNode(service, NodeQuery(viewId = "read"), allow)?.node)
+            val query = NodeQuery(text = "hidden leaf")
+            assertNull(extractor.findNode(service, query, allow))
+            assertNotNull(extractor.findNode(service, query, allow, visibleOnly = false))
+            assertEquals(tree.snapshotId, extractor.lastSnapshotId)
+        }
+        val interactive = extractor.dumpTree(service, interactiveOnly = true, windowVerdicts = allow)
+        assertEquals(4, interactive.totalNodes)
+        val full = extractor.dumpTree(service, visibleOnly = false, windowVerdicts = allow)
+        assertEquals(8, full.totalNodes)
+        assertFalse(full.windows.single().root!!.children.single().visible)
+    }
+
+    @Test
+    fun hiddenNodesRespectDepthVisitAndOutputLimits() {
+        val deep = FakeNode("hidden", shown = false, kids = mutableListOf(FakeNode("deep")))
+        val root = FakeNode("root", kids = mutableListOf(deep, FakeNode("next")))
+        val service = FakeService(root)
+        val extractor = UiTreeExtractor()
+        val shallow = extractor.dumpTree(service, maxDepth = 1, windowVerdicts = allow)
+        assertTrue(shallow.truncated)
+        assertEquals("next", shallow.windows.single().root!!.children.single().text)
+        val limited = extractor.dumpTree(service, maxNodes = 2, windowVerdicts = allow)
+        assertTrue(limited.truncated)
+        assertEquals(2, limited.totalNodes)
+        assertEquals("deep", limited.windows.single().root!!.children.single().text)
+        root.kids.clear()
+        repeat(WindowFactsCollector.MAX_NODES_PER_WINDOW) { root.kids.add(FakeNode(null, shown = false)) }
+        val bounded = extractor.dumpTree(service, windowVerdicts = allow)
+        assertTrue(bounded.truncated)
+        assertEquals(1, bounded.totalNodes)
+        assertTrue(WindowFactsCollector.collectWindows(service).single().truncated)
+    }
+
+    @Test
+    fun visiblePasswordBelowHiddenContainerStillMasksSensitiveInputs() {
+        val hidden = FakeNode(null, shown = false, kids = mutableListOf(FakeNode("secret", passwordField = true)))
+        val service = FakeService(FakeNode("root", kids = mutableListOf(hidden)))
+        val windows = WindowFactsCollector.collectWindows(service)
+        assertTrue(windows.single().nodes.any { it.isPassword })
+        val verdicts = SensitiveScreenGuard().evaluateWindowsForRead(windows, DeviceFacts())
+        assertTrue(verdicts[5] is GuardVerdict.Mask)
+        val tree = UiTreeExtractor().dumpTree(service, windowVerdicts = verdicts)
+        assertEquals(SensitiveScreenGuard.REDACTED_PLACEHOLDER, tree.windows.single().root!!.children.single().text)
+        assertFalse(UiTreeExtractor.formatCompactTree(tree).contains("secret"))
+    }
 
     @Test
     fun windowAbsentFromVerdictsIsHiddenAtTreeBuildTime() {
@@ -103,7 +182,8 @@ class RefDriftAndFallbackTest {
         assertNull("guard refused", relocate(FakeNode("root", kids = mutableListOf(fresh)), allowed = false))
         assertTrue(x.resolveRefDetailed("@1", snap) is RefLookupResult.NodeExpired)
 
-        assertSame(fresh, relocate(FakeNode("root", kids = mutableListOf(fresh)))?.node)
+        val hidden = FakeNode(null, shown = false, kids = mutableListOf(fresh))
+        assertSame(fresh, relocate(FakeNode("root", kids = mutableListOf(hidden)))?.node)
         assertTrue("rebound ref is live again", x.resolveRefDetailed("@1", snap) is RefLookupResult.Found)
     }
 

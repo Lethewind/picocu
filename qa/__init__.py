@@ -6,7 +6,7 @@ baseline visual diffing, and offline single-file HTML reporting for PICO OS / An
 
 from __future__ import annotations
 
-__version__ = "0.1.0"
+__version__ = "0.6.4"
 
 from qa.auditor import AuditConfig, AuditResult, Finding, LayoutAuditor
 from qa.client import PicoClient, PicoQAError, load_token, sanitize_url

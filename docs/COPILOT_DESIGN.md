@@ -1,4 +1,11 @@
-# PicoCU v0.3 随行助手与操控护栏设计
+# PicoCU v0.6.4 随行助手与操控护栏设计
+
+## 当前行为
+
+- `CopilotOrchestrator` 使用 `SensitiveScreenGuard` 检查上下文并提供发送预览。可选后端为 OpenAI 兼容接口、签名 Webhook、Streamable HTTP MCP。用户按需配置地址、模型与密钥。端侧用户密钥经 Android Keystore 保护，调试包设备令牌由 `LanAuthManager` 单独管理。
+- `bin/pico-copilot-bridge` 是 Webhook 接收端，默认只绑定回环。`mcp/picocu_mcp.py` 提供 stdio 操控工具。`picocu_health` 可诊断假连接空窗，`picocu_screenshot` 的 `pico-xr` 由主机显式指定本机设备。接口和样例见 [MCP.md](MCP.md)。
+- 签名 `/ask` 校验对象、提问、历史、图片、会话与动作白名单。`/session/reset` 要求单一会话标识或显式 `{"all":true}`。兼容旧版 Android 同时携带有效会话标识的全量重置请求，布尔值 `all=true` 优先。桥接错误采用固定文案，成功的回答和设备内容仍按不可信输入处理。操作建议最多五条，点选或输入必须指定节点引用，输入需附字符串。停止后由设备界面或已鉴权回环恢复。
+- 第 1 至 8 节保留早期产品设计、示意代码和候选用例。计划中的配对、语音、硬件适配和联动演示需单独验证。第 9 节记录已有会话协议。
 
 本文定义三项端侧能力：AI 接管指示与急停、敏感窗口硬屏蔽、空间随行悬浮球。架构背景见 [ARCHITECTURE.md](ARCHITECTURE.md)，威胁模型见 [SECURITY.md](SECURITY.md)。
 
@@ -7,7 +14,7 @@
 ## 1. 产品规则
 
 1. AI 每次截屏、读屏、点击、输入，佩戴者都能看到。
-2. 任何时刻都能一键停下，停下后只有佩戴者能恢复。
+2. 支持急停，允许佩戴者在设备上恢复，或经鉴权回环恢复。
 3. 密码、支付、认证、锁屏界面不截、不点、不外发。
 4. 悬浮球默认不联网。配置后端并确认后才会发送画面。
 5. 模型只能提出动作，端侧决定是否执行。

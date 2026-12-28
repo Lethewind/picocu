@@ -1345,21 +1345,21 @@ object WindowFactsCollector {
 
     private fun collectNodes(root: AccessibilityNodeInfo, out: MutableList<NodeFacts>): Boolean {
         var truncated = false
+        var visited = 1
         fun walk(node: AccessibilityNodeInfo, depth: Int) {
-            if (depth > MAX_DEPTH || out.size >= MAX_NODES_PER_WINDOW) {
-                truncated = true
-                return
+            // Match tree traversal: a visible password field can sit below a hidden spatial container.
+            if (depth == 0 || node.isVisibleToUser) {
+                out.add(extractNodeFacts(node))
             }
-            if (!node.isVisibleToUser && depth > 0) return
-            out.add(extractNodeFacts(node))
             val count = node.childCount
             for (i in 0 until count) {
-                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                walk(child, depth + 1)
-                if (out.size >= MAX_NODES_PER_WINDOW) {
+                if (depth >= MAX_DEPTH || visited >= MAX_NODES_PER_WINDOW) {
                     truncated = true
                     break
                 }
+                visited++
+                val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                walk(child, depth + 1)
             }
         }
         walk(root, 0)

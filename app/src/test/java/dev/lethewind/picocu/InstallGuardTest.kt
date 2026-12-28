@@ -30,6 +30,15 @@ class InstallGuardTest {
     )
 
     @Test
+    fun installationCallbackMustMatchBothCurrentActionAndSession() {
+        assertTrue(InstallGuard.matchesInstallCallback("current", 7, "current", 7))
+        assertFalse(InstallGuard.matchesInstallCallback("current", 7, "previous", 7))
+        assertFalse(InstallGuard.matchesInstallCallback("current", 7, null, 7))
+        assertFalse(InstallGuard.matchesInstallCallback("current", 7, "current", 8))
+        assertFalse(InstallGuard.matchesInstallCallback("current", 7, "current", -1))
+    }
+
+    @Test
     fun enforcesStrictDevLethewindPrefixWhitelistForAutoConfirm() {
         assertTrue(InstallGuard.isAutoConfirmAllowed("dev.lethewind.bilispace"))
         assertTrue(InstallGuard.isAutoConfirmAllowed("dev.lethewind.picocu"))

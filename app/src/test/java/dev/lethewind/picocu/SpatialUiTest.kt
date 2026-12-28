@@ -14,11 +14,11 @@ import java.util.concurrent.atomic.AtomicInteger
 class SpatialUiTest {
 
     @Test
-    fun tokenMaskingShowsOnlyFirst4AndLast4WithoutLeakingPlaintext() {
-        val raw = "a1b2c3d4e5f60718293a4b5c6d7e8f9011223344556677889900aabbccdd9f0e"
+    fun tokenPreviewUsesOnlyTheSha256Fingerprint() {
+        val raw = "a1b2" + "c3d4".repeat(14) + "9f0e"
         val masked = SpatialUiLogic.maskTokenPreview(raw)
 
-        assertEquals("a1b2••••9f0e", masked)
+        assertEquals("SHA256-118c3f9a", masked)
         assertFalse("Masked token must never contain middle characters", masked.contains("c3d4"))
         assertFalse("Masked token must never equal raw token", masked == raw)
 
@@ -27,7 +27,7 @@ class SpatialUiTest {
         assertEquals("未生成", SpatialUiLogic.maskTokenPreview(""))
         assertEquals("未生成", SpatialUiLogic.maskTokenPreview("   "))
         assertEquals("••••••", SpatialUiLogic.maskTokenPreview("12345678"))
-        assertEquals("abcd••••efgh", SpatialUiLogic.maskTokenPreview("abcdXefgh"))
+        assertEquals("••••••", SpatialUiLogic.maskTokenPreview("abcdXefgh"))
     }
 
     @Test

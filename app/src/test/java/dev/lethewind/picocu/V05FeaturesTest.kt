@@ -115,7 +115,7 @@ class V05FeaturesTest {
 
             override fun ask(request: CopilotRequest) = flow {
                 capturedRequests.add(request)
-                emit(CopilotEvent.TextDelta("回答：${request.prompt} (Bearer secretToken987654321)"))
+                emit(CopilotEvent.TextDelta("回答：${request.prompt} (Bearer mockBearer1234)"))
                 emit(CopilotEvent.Completed(Usage(5, 5, 10)))
             }
 
@@ -144,7 +144,7 @@ class V05FeaturesTest {
                         windowId = 10,
                         packageName = "dev.lethewind.reader",
                         appLabel = "Reader",
-                        sanitizedText = "Page text sk-secret1234567890abcdef",
+                        sanitizedText = "Page text sk-sample123456789",
                         tree = makeTree(1L, "Hello"),
                     )
                 }
@@ -194,9 +194,9 @@ class V05FeaturesTest {
         assertEquals(CopilotOrchestrator.MAX_HISTORY_TURNS, history.size)
         assertEquals("第 3 问", history.first().question)
         assertEquals("第 8 问", history.last().question)
-        assertFalse(history.last().answer.contains("secretToken987654321"))
+        assertFalse(history.last().answer.contains("mockBearer1234"))
         assertTrue(history.last().answer.contains("[REDACTED]"))
-        assertFalse((history.last().screenSummary ?: "").contains("sk-secret1234567890abcdef"))
+        assertFalse((history.last().screenSummary ?: "").contains("sk-sample123456789"))
 
         // FLAG_SECURE window hit -> MUST NOT send to backend and MUST NOT add to history
         blockNextWithFlagSecure = true
@@ -277,6 +277,9 @@ class V05FeaturesTest {
             val caps = wh.fetchCapabilities()
             assertNotNull(caps)
             assertTrue(wh.resetRemoteSession("pkg:demo"))
+            assertEquals("""{"sessionId":"pkg:demo"}""", capturedWebhookPaths.last().second)
+            assertFalse(wh.resetRemoteSession(" "))
+            assertEquals(1, capturedWebhookPaths.count { it.first == "/session/reset" })
 
             val mcpCfg = BackendConfig(
                 id = "mcp1",
@@ -365,7 +368,7 @@ class V05FeaturesTest {
         val redacted = ClipboardSyncPolicy.sanitizeForRead(
             ClipboardEntrySnapshot(
                 hasText = true,
-                text = "Header Bearer superSecretToken123456 password=MyPass99 sk-abcdefghijklmnop",
+                text = "Header Bearer exampleBearer123 password=MyPass99 sk-abcdefghijklmnop",
                 label = "Test",
                 isSensitive = false,
             ),
@@ -373,7 +376,7 @@ class V05FeaturesTest {
             redactSensitive = true,
         )
         assertTrue(redacted.redacted)
-        assertFalse(redacted.text.contains("superSecretToken123456"))
+        assertFalse(redacted.text.contains("exampleBearer123"))
         assertFalse(redacted.text.contains("MyPass99"))
         assertFalse(redacted.text.contains("sk-abcdefghijklmnop"))
 

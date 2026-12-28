@@ -142,7 +142,7 @@ class V04IntegrationContractTest {
 
     @Test
     fun clipboardOutboxRoutesEnforceAuthSecurityHeadersClientIsolationAndEmergencyStop423() = runBlocking {
-        val token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        val token = "01234567".repeat(8)
         val outbox = ClipboardOutbox()
         val stopMgr = EmergencyStopManager(lingerMs = 0L)
         val port = ServerSocket(0).use { it.localPort }

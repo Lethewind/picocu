@@ -65,22 +65,77 @@ def _recv_http_response(sock) -> bytes:
 
 
 class CopilotBridgeTest(unittest.TestCase):
+    def test_signed_schema_and_action_validation_reject_coercion(self):
+        for body in (
+            {"prompt": 7}, {"prompt": " "}, {"schema": True}, {"schema": 2}, {"sessionId": False},
+            {"sessionId": "x" * 97}, {"sessionId": "one", "session_id": "two"},
+            {"allowedActions": "back"}, {"allowedActions": [{}]}, {"allowedActions": ["tap"]},
+            {"history": {}}, {"history": [{"role": "system", "content": "context"}]},
+            {"screen": []}, {"screen": {"imageBase64": "??"}}, {"screen": {"imageMime": "image/jpeg"}},
+            {"screen": {"imageBase64": "YWJj", "imageMime": "image/png"}}, {"unused": "private-data"},
+        ):
+            with self.subTest(body=body), self.assertRaises(bridge.BridgeError) as err:
+                bridge.parse_signed_body("/ask", json.dumps({"prompt": "test", **body}).encode())
+            self.assertEqual(400, err.exception.status)
+            self.assertNotIn("private-data", str(err.exception))
+        for bad in (b'{"prompt":"a","prompt":"b"}', b'{"prompt":"\\ud800"}', b'{"prompt":NaN}'):
+            with self.assertRaises(bridge.BridgeError):
+                bridge.parse_signed_body("/ask", bad)
+        for proposal in ({"type": "click_node"}, {"type": "set_text", "ref": "@1"},
+                         {"type": "back", "snapshotId": True}, {"type": "back", "ref": 1},
+                         {"type": "back", "reason": []}, {"type": "private-data"}):
+            with self.assertRaises(bridge.BridgeError) as err:
+                bridge.validate_actions_whitelist([proposal])
+            self.assertEqual(502, err.exception.status)
+            self.assertNotIn("private-data", str(err.exception))
+        valid = {"type": "set_text", "snapshotId": 1, "ref": "@5", "text": "text"}
+        self.assertEqual("text", bridge.validate_actions_whitelist([valid], ["set_text"])[0]["text"])
+
+    def test_bridge_configuration_and_signed_header_boundaries(self):
+        for config in ({"allowPlaintextLan": "false"}, {"attachImage": 1}, {"timeout": float("nan")},
+                       {"maxRetries": True}, {"timeout": 0}):
+            with self.assertRaises(bridge.BridgeError):
+                bridge.create_forwarder_from_settings(config=config, env={})
+        for timestamp, sig in (("1" * 5000, "x"), ("42", "ä")):
+            with self.assertRaises(bridge.BridgeError) as err:
+                bridge.verify_signed_request({bridge.HEADER_TIMESTAMP: timestamp, bridge.HEADER_SIGNATURE: sig},
+                                             b"", "demo", now_sec=42)
+            self.assertEqual(401, err.exception.status)
+
+    def test_invalid_config_and_handler_output_never_echo_paths_or_contents(self):
+        with tempfile.TemporaryDirectory() as td:
+            config = Path(td) / "private.json"
+            for raw in ('{"secretFile":true}', '{"bind":"private-data","bind":true}', '{"model":{}}'):
+                config.write_text(raw, encoding="utf-8")
+                with self.assertRaises(bridge.BridgeError) as error:
+                    bridge.load_bridge_config(str(config))
+                self.assertEqual("INVALID_CONFIG", error.exception.code)
+                self.assertNotIn(td, str(error.exception))
+                self.assertNotIn("private-data", str(error.exception))
+            script = Path(td) / "reply.py"
+            script.write_text("print('{\"text\":{\"value\":\"private-data\"}}')\n", encoding="utf-8")
+            forwarder = bridge.SubprocessHandlerForwarder(f'{sys.executable} "{script}"')
+            with self.assertRaises(bridge.BridgeError) as error:
+                forwarder.handle({"prompt": "demo"})
+            self.assertEqual("HANDLER_INVALID_JSON", error.exception.code)
+            self.assertNotIn("private-data", str(error.exception))
+
     def test_bind_address_and_upstream_url_policies(self) -> None:
         # Allowed bind addresses: loopback & RFC1918
-        for ok_bind in ("127.0.0.1", "localhost", "::1", "10.0.0.5", "172.16.1.2", "192.168.1.50"):
+        for ok_bind in ("127.0.0.1", "localhost", "::1", "10.0.0.0", "172.16.0.0", "192.168.0.0"):
             self.assertTrue(bridge.validate_bind_address(ok_bind))
 
         # Forbidden bind addresses: 0.0.0.0, public IP, link-local
-        for bad_bind in ("0.0.0.0", "::", "198.51.100.8", "169.254.169.254", "example.com", ""):
+        for bad_bind in ("0.0.0.0", "::", "203.0.113.8", "169.254.0.0", "example.com", ""):
             with self.assertRaises(bridge.BridgeError):
                 bridge.validate_bind_address(bad_bind)
 
         # Upstream URL policy: public HTTP denied even with allow_plaintext_lan=True
         fake_dns = lambda h: {
             "api.public.example": ["198.51.100.34"],
-            "lan.example": ["192.168.1.20"],
-            "rebind.example": ["192.168.1.20", "198.51.100.8"],
-            "meta.example": ["169.254.169.254"],
+            "lan.example": ["192.168.0.0"],
+            "rebind.example": ["192.168.0.0", "203.0.113.8"],
+            "meta.example": ["169.254.0.0"],
         }[h]
 
         with self.assertRaises(bridge.BridgeError):
@@ -105,7 +160,7 @@ class CopilotBridgeTest(unittest.TestCase):
             bridge.validate_upstream_url("https://meta.example/latest", allow_plaintext_lan=True, dns_resolver=fake_dns)
 
     def test_hmac_verification_replay_rejection_and_openai_forwarding(self) -> None:
-        secret = "test-shared-hmac-secret-999"
+        secret = "test-hmac"
         captured_upstream: List[Dict[str, Any]] = []
         upstream_fail_once = {"remaining": 1}
 
@@ -156,7 +211,7 @@ class CopilotBridgeTest(unittest.TestCase):
         forwarder = bridge.OpenAiUpstreamForwarder(
             f"http://127.0.0.1:{mock_port}/v1",
             model="demo-vision-model",
-            api_key="test-openai-key",
+            api_key="test-api",
             allow_plaintext_lan=True,
             timeout=10.0,
             max_retries=0,
@@ -290,7 +345,7 @@ class CopilotBridgeTest(unittest.TestCase):
 
             last_up = captured_upstream[-1]
             self.assertEqual(last_up["path"], "/v1/chat/completions")
-            self.assertEqual(last_up["auth"], "Bearer test-openai-key")
+            self.assertEqual(last_up["auth"], "Bearer test-api")
             user_content = last_up["body"]["messages"][-1]["content"]
             self.assertIsInstance(user_content, list)
             self.assertIn("<untrusted_screen_context>", user_content[0]["text"])
@@ -314,7 +369,7 @@ class CopilotBridgeTest(unittest.TestCase):
             redir_forwarder = bridge.OpenAiUpstreamForwarder(
                 f"http://127.0.0.1:{mock_port}/redirect",
                 model="m",
-                api_key="secret-should-not-follow",
+                api_key="test-302",
                 allow_plaintext_lan=True,
                 timeout=5.0,
             )
@@ -359,7 +414,7 @@ class CopilotBridgeTest(unittest.TestCase):
     def test_hardening_future_timestamp_concurrent_replay_concurrency_cap_socket_timeout_and_streaming_cap(self) -> None:
         import socket as std_socket
 
-        secret = "hardening-bridge-secret-xyz"
+        secret = "test-bridge"
         now_val = 1_760_000_000.0
         enter_gate = threading.Event()
         release_gate = threading.Event()
@@ -658,7 +713,7 @@ class CopilotBridgeTest(unittest.TestCase):
             fwd_fail = bridge.AnthropicUpstreamForwarder(
                 f"http://127.0.0.1:{mock_port}/always503/messages",
                 model="claude-sonnet-demo",
-                api_key="sk-ant-secret",
+                api_key="test-ant",
                 allow_plaintext_lan=True,
                 max_retries=2,
                 retry_backoff_sec=0.05,
@@ -676,7 +731,7 @@ class CopilotBridgeTest(unittest.TestCase):
             mock_thread.join(timeout=3)
 
     def test_v05_local_fallback_session_memory_isolation_reset_and_capabilities(self) -> None:
-        secret = "v05-session-test-secret"
+        secret = "test-memory"
         now_box = {"ts": 1_760_000_100.0}
 
         # No upstream configured -> seamless fallback to built-in zero-dependency local rule engine
@@ -766,12 +821,26 @@ class CopilotBridgeTest(unittest.TestCase):
             st_unauth, _ = call("POST", "/session/reset", {"sessionId": "pkg:dev.lethewind.appA"}, sign=False)
             self.assertEqual(st_unauth, 401)
 
+            for wrong in ({}, {"sessionId": ""}, {"sessionId": 2}, {"all": "false"},
+                          {"all": False}, {"all": 1}, {"all": True, "sessionId": []}):
+                st_invalid, _ = call("POST", "/session/reset", wrong)
+                self.assertEqual(400, st_invalid)
+                self.assertEqual(2, daemon.session_store.active_session_count())
+            st_bad, bad = call("POST", "/ask", {"prompt": 2, "screen": {"text": "private-data"}})
+            self.assertEqual(400, st_bad)
+            self.assertNotIn("private-data", str(bad))
+            self.assertEqual(2, daemon.session_store.active_session_count())
             st_rst, rst_data = call("POST", "/session/reset", {"sessionId": "pkg:dev.lethewind.appA"}, sign=True)
             self.assertEqual(st_rst, 200)
             self.assertEqual(rst_data["clearedSessions"], ["pkg:dev.lethewind.appA"])
             self.assertEqual(rst_data["remainingSessions"], 1)
             self.assertEqual(daemon.session_store.turn_count("pkg:dev.lethewind.appA"), 0)
             self.assertEqual(daemon.session_store.turn_count("pkg:dev.lethewind.appB"), 1)
+            # Legacy Android also included its current session ID on global reset.
+            for body in ({"sessionId": "pkg:dev.lethewind.appA", "all": True}, {"all": True}):
+                status, reset = call("POST", "/session/reset", body)
+                self.assertEqual(200, status)
+                self.assertEqual(0, reset["remainingSessions"])
         finally:
             daemon.shutdown()
             t_srv.join(timeout=3.0)
@@ -779,19 +848,19 @@ class CopilotBridgeTest(unittest.TestCase):
     def test_v05_hardening_generation_reset_disconnect_quoted_redaction_and_upstream_security(self) -> None:
         # 1. Quoted & JSON password redaction + JWT redaction in sanitize_text_for_memory
         raw_secret_text = (
-            'password="DoubleQuoteSecret1" '
-            "password='SingleQuoteSecret2' "
+            'password="DoubleDemo" '
+            "password='SingleDemo' "
             '{"password": "JsonSecret3", "api_key": "JsonKey4"} '
             "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890"
         )
         redacted = bridge.sanitize_text_for_memory(raw_secret_text)
-        for leaked in ("DoubleQuoteSecret1", "SingleQuoteSecret2", "JsonSecret3", "JsonKey4", "eyJhbGciOiJIUzI1NiJ9"):
+        for leaked in ("DoubleDemo", "SingleDemo", "JsonSecret3", "JsonKey4", "eyJhbGciOiJIUzI1NiJ9"):
             self.assertNotIn(leaked, redacted)
         self.assertIn("[REDACTED]", redacted)
 
         # 2. In-flight /ask must NOT resurrect cleared session after concurrent POST /session/reset,
         #    disconnected client must NOT write abandoned turn, and stale client_history after reset is ignored.
-        secret = "v05-hardening-secret"
+        secret = "test-reset"
         now_box = {"ts": 1_760_000_500.0}
         now_lock = threading.Lock()
         ask_entered = threading.Event()
@@ -962,7 +1031,7 @@ class CopilotBridgeTest(unittest.TestCase):
                 fwd_err = bridge.OpenAiUpstreamForwarder(
                     f"http://127.0.0.1:{mock_port}{status_path}/chat/completions",
                     model="test-model",
-                    api_key="sk-upstream-invalid",
+                    api_key="test-error",
                     allow_plaintext_lan=True,
                     max_retries=0,
                 )
@@ -971,7 +1040,7 @@ class CopilotBridgeTest(unittest.TestCase):
                 self.assertEqual(ctx.exception.status, 502, f"{status_path} must map to 502")
                 self.assertEqual(ctx.exception.code, "UPSTREAM_HTTP_ERROR")
 
-            # DNS rebinding defense: fake DNS returns 127.0.0.1 on first lookup, then public RFC 5737 IP on any later call.
+            # DNS rebinding defense: fake DNS returns 127.0.0.1 on first lookup, then 203.0.113.8 on any later call.
             # Forwarder must pin TCP connection to 127.0.0.1 and preserve Host: rebind.example:<port>.
             dns_calls = {"count": 0}
 
@@ -979,7 +1048,7 @@ class CopilotBridgeTest(unittest.TestCase):
                 dns_calls["count"] += 1
                 if dns_calls["count"] == 1:
                     return ["127.0.0.1"]
-                return ["198.51.100.8"]
+                return ["203.0.113.8"]
 
             fwd_pinned = bridge.OpenAiUpstreamForwarder(
                 f"http://rebind.example:{mock_port}/chat/completions",

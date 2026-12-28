@@ -1,5 +1,7 @@
 package dev.lethewind.picocu
 
+import android.accessibilityservice.AccessibilityService
+import android.view.KeyEvent
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
@@ -12,6 +14,52 @@ import java.util.concurrent.atomic.AtomicBoolean
 class ActionExecutorAndScrollTest {
 
     private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
+
+    @Test
+    fun globalKeyAliasesUseTheSameAndroidActionAndGuard() {
+        val aliases = mapOf(
+            AccessibilityService.GLOBAL_ACTION_BACK to listOf("back", "KEYCODE_BACK", KeyEvent.KEYCODE_BACK.toString()),
+            AccessibilityService.GLOBAL_ACTION_HOME to listOf("home", "keycode_home", KeyEvent.KEYCODE_HOME.toString()),
+            AccessibilityService.GLOBAL_ACTION_RECENTS to listOf(
+                "recents", "app_switch", "app-switch", "KEYCODE_APP_SWITCH", "KEYCODE_RECENT_APPS",
+                KeyEvent.KEYCODE_APP_SWITCH.toString(), KeyEvent.KEYCODE_RECENT_APPS.toString(),
+            ),
+            AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS to listOf(
+                "notifications", "KEYCODE_NOTIFICATION", KeyEvent.KEYCODE_NOTIFICATION.toString(),
+            ),
+            AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS to listOf("quick_settings", "Quick-Settings", "KEYCODE_QUICK_SETTINGS", "qs"),
+            AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT to listOf("take_screenshot", "KEYCODE_TAKE_SCREENSHOT"),
+            AccessibilityService.GLOBAL_ACTION_DISMISS_NOTIFICATION_SHADE to listOf("dismiss_notification_shade"),
+        )
+        for ((action, names) in aliases) {
+            val expectedGuard = when (action) {
+                AccessibilityService.GLOBAL_ACTION_BACK, AccessibilityService.GLOBAL_ACTION_HOME -> GuardOperation.GLOBAL_BACK_HOME
+                AccessibilityService.GLOBAL_ACTION_TAKE_SCREENSHOT -> GuardOperation.SCREENSHOT_DISPLAY
+                else -> GuardOperation.GLOBAL_OTHER
+            }
+            for (name in names) {
+                val req = ActionRequest(type = "global", globalAction = name, displayId = 9)
+                assertEquals(name, action, GlobalAction.resolve(req)?.id)
+                val resolved = ActionGuardResolver.resolve(req) { _, _ -> error("Unexpected node lookup") }
+                val guard = (resolved as ActionGuardResolution.Valid).guardRequest
+                assertEquals(name, expectedGuard, guard.operation)
+                assertEquals(name, if (expectedGuard == GuardOperation.SCREENSHOT_DISPLAY) 9 else null, guard.targetDisplayId)
+            }
+        }
+        assertEquals(GlobalAction.HOME, GlobalAction.resolve(ActionRequest(type = "global", text = " HOME ")))
+    }
+
+    @Test
+    fun unsupportedHardwareKeysAreRejectedBeforeGlobalDispatch() {
+        for (key in listOf("KEYCODE_VOLUME_UP", "26", "KEYCODE_SETTINGS", "KEYCODE_3", "KEYCODE_4", "BUTTON_B", "")) {
+            val req = ActionRequest(type = "global", globalAction = key, text = "back")
+            assertNull(GlobalAction.resolve(req))
+            val rejected = ActionGuardResolver.resolve(req) { _, _ -> null } as ActionGuardResolution.Reject
+            assertEquals(400, rejected.status)
+            assertEquals("UNSUPPORTED_GLOBAL_ACTION", rejected.errorCode)
+            assertTrue(rejected.message.contains("ADB"))
+        }
+    }
 
     @Test
     fun setTextWithExplicitSelectorNeverFallsBackToFocusedNodeWhenMissing() {

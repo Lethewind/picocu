@@ -105,10 +105,10 @@ class DebugBridgeTest {
               "appVersion": "1.5.0-debug",
               "cookie": "SESSDATA=supersecretcookie123; bili_jct=csrf999",
               "access_token": "tok_secret_value_abc",
-              "private_ip": "192.168.50.22",
+              "private_ip": "192.168.0.0",
               "events": [
                 {
-                  "msg": "HTTP failed to http://192.168.1.88:8080/api?SESSDATA=abc123&token=xyz789 with Authorization: Bearer secretToken12345678 and host 10.0.12.34 or 172.20.5.6",
+                  "msg": "HTTP failed to http://192.168.0.0:8080/api?SESSDATA=abc123&token=xyz789 with Authorization: Bearer secretToken12345678 and host 10.0.0.0 or 172.16.0.0",
                   "jwt": "eyJhbGciOiJIUzI1NiJ9.eyJ1aWQiOjEyMzQ1Njc4fQ.signatureValueHere123",
                   "header": "Cookie: SESSDATA=foo123; DedeUserID=987654",
                   "errorCode": "IO_NETWORK_TIMEOUT"
@@ -128,10 +128,10 @@ class DebugBridgeTest {
         assertFalse(serialized.contains("supersecretcookie123"))
         assertFalse(serialized.contains("csrf999"))
         assertFalse(serialized.contains("tok_secret_value_abc"))
-        assertFalse(serialized.contains("192.168.50.22"))
-        assertFalse(serialized.contains("192.168.1.88"))
-        assertFalse(serialized.contains("10.0.12.34"))
-        assertFalse(serialized.contains("172.20.5.6"))
+        assertFalse(serialized.contains("192.168.0.0"))
+        assertFalse(serialized.contains("192.168.0.0"))
+        assertFalse(serialized.contains("10.0.0.0"))
+        assertFalse(serialized.contains("172.16.0.0"))
         assertFalse(serialized.contains("secretToken12345678"))
         assertFalse(serialized.contains("eyJhbGciOiJIUzI1NiJ9"))
         assertFalse(serialized.contains("foo123"))
@@ -165,12 +165,12 @@ class DebugBridgeTest {
 
         // 3. Provider SecurityException -> 403
         val c3 = DebugBridgeClient(FakeTransport(onQuery = { _, _, _, _ ->
-            DebugProviderOutcome.SecurityDenied("Caller UID rejected from 192.168.1.10")
+            DebugProviderOutcome.SecurityDenied("Caller UID rejected from 192.168.0.0")
         }))
         val (s3, r3) = c3.fetchDiagnostics("dev.lethewind.bilispace", "summary")
         assertEquals(403, s3)
         assertEquals("CALLER_REJECTED", r3.errorCode)
-        assertFalse(r3.error!!.contains("192.168.1.10"))
+        assertFalse(r3.error!!.contains("192.168.0.0"))
 
         // 4. Provider Timeout -> 504
         val c4 = DebugBridgeClient(FakeTransport(onQuery = { _, _, _, _ -> DebugProviderOutcome.Timeout(3000L) }))
@@ -277,24 +277,24 @@ class DebugBridgeTest {
         // 1. Oversized valid JSON with secret at the beginning AND after MAX_PAYLOAD_BYTES:
         //    must redact full JSON BEFORE truncating!
         val padding = "A".repeat(DebugBridgePolicy.MAX_PAYLOAD_BYTES + 2048)
-        val hugeWithSecrets = """{"token":"TOP_SECRET_HEAD_999","api-key":"HYPHEN_SECRET_KEY","log":"$padding","refresh-token":"TAIL_SECRET_888"}"""
+        val hugeWithSecrets = """{"token":"HEAD_DEMO","api-key":"HYPHEN_DEMO","log":"$padding","refresh-token":"TAIL_DEMO"}"""
         val client1 = DebugBridgeClient(FakeTransport(onQuery = { _, _, _, _ -> DebugProviderOutcome.RawJson(hugeWithSecrets) }))
         val (s1, r1) = client1.fetchDiagnostics("dev.lethewind.bilispace", "events")
         assertEquals(200, s1)
         assertTrue(r1.truncated)
         val out1 = r1.data.toString()
-        assertFalse(out1.contains("TOP_SECRET_HEAD_999"))
-        assertFalse(out1.contains("HYPHEN_SECRET_KEY"))
-        assertFalse(out1.contains("TAIL_SECRET_888"))
+        assertFalse(out1.contains("HEAD_DEMO"))
+        assertFalse(out1.contains("HYPHEN_DEMO"))
+        assertFalse(out1.contains("TAIL_DEMO"))
         assertTrue(out1.contains(DiagnosticsRedactor.REDACTED))
 
         // 2. Non-JSON / broken truncated JSON fallback with quoted, hyphenated, and EOF-truncated secrets
-        val brokenNonJson = """{"token":"quotedTok123", 'api-key':'hyphenKey456', "access-token": "accTok789", "x-api-key":"xKey000", "client-secret":"cSec111", refresh-token=refTok222, "password":"truncated_eof_secret"""
+        val brokenNonJson = """{"token":"quotedDemo", 'api-key':'hyphenDemo', "access-token": "accTok789", "x-api-key":"xKey000", "client-secret":"cSec111", refresh-token=refTok222, "password":"endDemo"""
         val client2 = DebugBridgeClient(FakeTransport(onQuery = { _, _, _, _ -> DebugProviderOutcome.RawJson(brokenNonJson) }))
         val (s2, r2) = client2.fetchDiagnostics("dev.lethewind.bilispace", "events")
         assertEquals(200, s2)
         val out2 = r2.data.toString()
-        for (leak in listOf("quotedTok123", "hyphenKey456", "accTok789", "xKey000", "cSec111", "refTok222", "truncated_eof_secret")) {
+        for (leak in listOf("quotedDemo", "hyphenDemo", "accTok789", "xKey000", "cSec111", "refTok222", "endDemo")) {
             assertFalse("Secret '$leak' leaked in non-JSON fallback: $out2", out2.contains(leak))
         }
 
@@ -370,7 +370,7 @@ class DebugBridgeTest {
 
     @Test
     fun p2BiliSpaceCrossContractAlignsAuthorityCallQueryAndJsonSchema() = runBlocking {
-        // Mirrors BiliSpace DebugDiagnosticsProvider.kt & DiagnosticsRecorder.kt (Lethewind/bilispace)
+        // Mirrors the BiliSpace DebugDiagnosticsProvider.kt and DiagnosticsRecorder.kt.
         val bilispaceSummary = """
             {
               "schema": 1,

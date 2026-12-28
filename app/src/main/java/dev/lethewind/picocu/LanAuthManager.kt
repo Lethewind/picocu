@@ -218,7 +218,8 @@ class LanAuthManager(
 
         fun maskToken(token: String): String {
             if (token.length <= 12) return "••••••"
-            return "${token.take(6)}••••••${token.takeLast(6)}"
+            val digest = MessageDigest.getInstance("SHA-256").digest(token.toByteArray(StandardCharsets.UTF_8))
+            return digest.take(4).joinToString("", prefix = "SHA256-") { "%02x".format(it) }
         }
 
         fun extractBearerToken(authHeader: String?): String? {

@@ -170,16 +170,17 @@ class UiTreeExtractor {
                 complete = false
                 return
             }
-            if (depth > 0 && !node.isVisibleToUser) return
-            candidates.add(
-                RefFingerprint(
-                    packageName = node.packageName?.toString(),
-                    viewId = node.viewIdResourceName,
-                    className = node.className?.toString(),
-                    text = node.text?.toString(),
-                    contentDescription = node.contentDescription?.toString(),
-                ) to node,
-            )
+            if (depth == 0 || node.isVisibleToUser) {
+                candidates.add(
+                    RefFingerprint(
+                        packageName = node.packageName?.toString(),
+                        viewId = node.viewIdResourceName,
+                        className = node.className?.toString(),
+                        text = node.text?.toString(),
+                        contentDescription = node.contentDescription?.toString(),
+                    ) to node,
+                )
+            }
             for (i in 0 until node.childCount) {
                 val child = runCatching { node.getChild(i) }.getOrNull()
                 if (child == null) {
@@ -350,8 +351,8 @@ class UiTreeExtractor {
         val isCommittedOrPendingCommit = commitToRefStore || snapshotId != null
         val snapId = snapshotId ?: if (commitToRefStore) refStore.nextSnapshotId() else 0L
         val newRefs = LinkedHashMap<String, RefEntry>()
-        var refSeq = 0
         var totalNodes = 0
+        val visitLimit = maxOf(maxNodes, WindowFactsCollector.MAX_NODES_PER_WINDOW)
         var truncated = false
 
         val rawWindows = WindowFactsCollector.collectAllRawWindows(service)
@@ -423,44 +424,38 @@ class UiTreeExtractor {
                 )
                 continue
             }
-            if (rootNode == null) {
+            if (rootNode == null || totalNodes >= maxNodes) {
+                if (rootNode != null) truncated = true
                 windowTrees.add(WindowTreeDto(window = winSnap, nodeCount = 0, root = null))
                 continue
             }
             val maskAllEditable = verdict is GuardVerdict.Mask
-            var winNodes = 0
-            fun walk(node: AccessibilityNodeInfo, depth: Int): UiNodeDto? {
-                if (depth > maxDepth) {
-                    truncated = true
-                    return null
-                }
-                if (totalNodes >= maxNodes) {
-                    truncated = true
-                    return null
-                }
-                if (visibleOnly && !node.isVisibleToUser && depth > 0) {
-                    return null
-                }
-
-                val children = ArrayList<UiNodeDto>()
-                val childCount = node.childCount
-                for (i in 0 until childCount) {
-                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
-                    val childDto = walk(child, depth + 1)
-                    if (childDto != null) {
-                        children.add(childDto)
-                    }
-                    if (totalNodes >= maxNodes) {
+            val previousCount = totalNodes
+            // Bound hidden work per window, while maxNodes limits output across all windows.
+            var visited = 1
+            fun walk(node: AccessibilityNodeInfo, depth: Int, siblings: MutableList<UiNodeDto>) {
+                // XR containers may be invisible or have empty bounds while their children are usable.
+                // Promote those children without publishing a ref or label for the hidden container.
+                val keep = depth == 0 || !visibleOnly || node.isVisibleToUser
+                val children = if (keep) ArrayList<UiNodeDto>() else siblings
+                if (keep) totalNodes++ // Reserve the parent before spending the remaining output budget.
+                for (i in 0 until node.childCount) {
+                    if (depth >= maxDepth || totalNodes >= maxNodes || visited >= visitLimit) {
                         truncated = true
                         break
                     }
+                    visited++
+                    val child = runCatching { node.getChild(i) }.getOrNull() ?: continue
+                    walk(child, depth + 1, children)
                 }
+                if (!keep) return
 
-                val isInteresting = !interactiveOnly || isNodeInteresting(node) || children.isNotEmpty() || depth == 0
-                if (!isInteresting) return null
-
-                val ref = "@${++refSeq}"
+                val ref = "@${newRefs.size + 1}"
                 val dto = toNodeDto(node, ref, winSnap.id, children, maskAllEditable = maskAllEditable)
+                if (interactiveOnly && depth > 0 && children.isEmpty() && !isNodeInteresting(dto)) {
+                    totalNodes--
+                    return
+                }
                 newRefs[ref] = RefEntry(
                     ref = ref,
                     snapshotId = snapId,
@@ -468,13 +463,12 @@ class UiTreeExtractor {
                     node = node,
                     dto = dto,
                 )
-                totalNodes++
-                winNodes++
-                return dto
+                siblings.add(dto)
             }
 
-            val rootDto = walk(rootNode, 0)
-            windowTrees.add(WindowTreeDto(window = winSnap, nodeCount = winNodes, root = rootDto))
+            val roots = ArrayList<UiNodeDto>(1)
+            walk(rootNode, 0, roots)
+            windowTrees.add(WindowTreeDto(window = winSnap, nodeCount = totalNodes - previousCount, root = roots.single()))
         }
 
         // Only explicit tree dumps commit to the global @ref snapshot store;
@@ -501,6 +495,7 @@ class UiTreeExtractor {
         service: AccessibilityService,
         query: NodeQuery,
         windowVerdicts: Map<Int, GuardVerdict> = emptyMap(),
+        visibleOnly: Boolean = true,
     ): RefEntry? {
         if (!query.ref.isNullOrBlank()) {
             return resolveRef(query.ref, query.snapshotId)
@@ -514,7 +509,7 @@ class UiTreeExtractor {
             allWindows = query.windowId == null && query.pkg == null,
             maxDepth = 30,
             maxNodes = 1200,
-            visibleOnly = true,
+            visibleOnly = visibleOnly,
             interactiveOnly = false,
             windowVerdicts = windowVerdicts,
             commitToRefStore = false,
@@ -522,7 +517,7 @@ class UiTreeExtractor {
 
         val matches = ephemeralRefs.values
             .sortedBy { it.ref.removePrefix("@").toIntOrNull() ?: Int.MAX_VALUE }
-            .filter { entry -> matchesQuery(entry.dto, query) }
+            .filter { entry -> (!visibleOnly || entry.dto.visible) && matchesQuery(entry.dto, query) }
 
         if (matches.isEmpty()) return null
         val idx = query.index.coerceIn(0, matches.lastIndex)
@@ -575,15 +570,12 @@ class UiTreeExtractor {
                         "bounds=(${w.bounds.left},${w.bounds.top},${w.bounds.right},${w.bounds.bottom}) [$flags]"
                 )
                 fun emit(node: UiNodeDto, indent: Int) {
-                    val hasLabel = !node.text.isNullOrBlank() ||
-                        !node.contentDescription.isNullOrBlank() ||
-                        !node.viewId.isNullOrBlank() ||
-                        node.clickable || node.editable || node.scrollable || node.checkable
-                    if (hasLabel || indent == 0) {
+                    val show = indent == 0 || isNodeInteresting(node)
+                    if (show) {
                         repeat(indent.coerceAtMost(12)) { append("  ") }
                         appendLine(formatCompactNode(node))
                     }
-                    val nextIndent = if (hasLabel || indent == 0) indent + 1 else indent
+                    val nextIndent = if (show) indent + 1 else indent
                     for (c in node.children) {
                         emit(c, nextIndent)
                     }
@@ -600,6 +592,8 @@ class UiTreeExtractor {
             }
             if (!node.text.isNullOrBlank()) append(" text=${quoteOrNull(truncate(node.text, 80))}")
             if (!node.contentDescription.isNullOrBlank()) append(" desc=${quoteOrNull(truncate(node.contentDescription, 80))}")
+            if (!node.hint.isNullOrBlank()) append(" hint=${quoteOrNull(truncate(node.hint, 80))}")
+            if (!node.stateDescription.isNullOrBlank()) append(" state=${quoteOrNull(truncate(node.stateDescription, 80))}")
             if (!node.viewId.isNullOrBlank()) append(" id=${node.viewId.substringAfterLast('/')}")
             append(" (${node.bounds.left},${node.bounds.top},${node.bounds.right},${node.bounds.bottom})")
             val attrs = buildList {
@@ -607,9 +601,12 @@ class UiTreeExtractor {
                 if (node.longClickable) add("longClick")
                 if (node.editable) add("edit")
                 if (node.scrollable) add("scroll")
+                if (node.checkable && !node.checked) add("checkable")
                 if (node.checked) add("checked")
                 if (node.selected) add("selected")
                 if (node.focused) add("focused")
+                if (isEmpty()) addAll(node.actions.filterNot { it == "focus" })
+                if (!node.visible) add("hidden")
                 if (!node.enabled) add("disabled")
             }
             if (attrs.isNotEmpty()) append(" ${attrs.joinToString(",")}")
@@ -619,15 +616,15 @@ class UiTreeExtractor {
         private const val RELOCATE_MAX_DEPTH = 80
         private const val RELOCATE_MAX_NODES = 3000
 
-        private fun isNodeInteresting(node: AccessibilityNodeInfo): Boolean {
-            return node.isClickable ||
-                node.isLongClickable ||
-                node.isEditable ||
-                node.isScrollable ||
-                node.isCheckable ||
+        private fun isNodeInteresting(node: UiNodeDto): Boolean {
+            return node.clickable || node.longClickable || node.editable || node.scrollable ||
+                node.checkable || node.checked || node.selected || node.focused ||
                 !node.text.isNullOrBlank() ||
                 !node.contentDescription.isNullOrBlank() ||
-                !node.viewIdResourceName.isNullOrBlank()
+                !node.viewId.isNullOrBlank() ||
+                !node.hint.isNullOrBlank() ||
+                !node.stateDescription.isNullOrBlank() ||
+                node.actions.any { it != "focus" }
         }
 
         private fun toWindowSnapshot(w: AccessibilityWindowInfo, displayId: Int = if (Build.VERSION.SDK_INT >= 30) w.displayId else 0): WindowSnapshot {

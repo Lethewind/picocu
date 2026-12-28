@@ -494,7 +494,7 @@ class LanPage(context: Context, wide: Boolean, actions: ConsoleActions) : Consol
             addView(summary)
         }
         val credential = card {
-            addView(SpatialWidgets.sectionHeader(context, "访问凭据", "仅显示前 4 位与后 4 位"))
+            addView(SpatialWidgets.sectionHeader(context, "访问凭据", "仅显示 SHA-256 摘要前 8 位"))
             addView(token, SpatialWidgets.fullWidth(bottomMarginPx = dp(8)))
             addView(note("复制时标记为敏感内容，剪贴板预览不会显示原文。轮换后旧凭据立即失效。", 12f, SpatialColors.TEXT_MUTED))
             addView(SpatialWidgets.spacer(context))

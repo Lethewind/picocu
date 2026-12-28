@@ -294,7 +294,7 @@ class V04HardeningTest {
                     listOf(InetAddress.getByName("127.0.0.1"))
                 } else {
                     // Simulate DNS rebinding to a public/forbidden IP on any second lookup
-                    listOf(InetAddress.getByName("198.51.100.8"))
+                    listOf(InetAddress.getByName("203.0.113.8"))
                 }
             }
             val policy = BackendUrlPolicy(rebindingDns)
@@ -315,11 +315,11 @@ class V04HardeningTest {
             // preserves TLS SNI and system certificate/HostnameVerifier checks, while blocking 3xx & private/metadata IPs.
             val httpsPolicy = BackendUrlPolicy { host ->
                 when (host) {
-                    "api.copilot.example" -> listOf(InetAddress.getByAddress(byteArrayOf(198.toByte(), 51, 100, 34)))
+                    "api.copilot.example" -> listOf(InetAddress.getByAddress(byteArrayOf(203.toByte(), 0, 113, 34)))
                     "private-lan.example" -> listOf(InetAddress.getByAddress(byteArrayOf(192.toByte(), 168.toByte(), 1, 20)))
                     "loopback-ssrf.example" -> listOf(InetAddress.getByName("127.0.0.1"))
                     "metadata.example" -> listOf(InetAddress.getByAddress(byteArrayOf(169.toByte(), 254.toByte(), 169.toByte(), 254.toByte())))
-                    else -> listOf(InetAddress.getByAddress(byteArrayOf(198.toByte(), 51, 100, 34)))
+                    else -> listOf(InetAddress.getByAddress(byteArrayOf(203.toByte(), 0, 113, 34)))
                 }
             }
             val httpsVerdict = httpsPolicy.validate("https://api.copilot.example:8443/v1/chat/completions", allowPlaintextLan = false)
@@ -338,7 +338,7 @@ class V04HardeningTest {
                 "api.copilot.example",
                 conn.url.host,
             )
-            assertNotEquals("HTTPS connection URL must NOT rewrite host to IP literal", "198.51.100.34", conn.url.host)
+            assertNotEquals("HTTPS connection URL must NOT rewrite host to IP literal", "203.0.113.34", conn.url.host)
             assertEquals(8443, conn.url.port)
             assertFalse("HTTPS connection MUST disable automatic 3xx redirects", conn.instanceFollowRedirects)
             assertTrue("3xx redirect status must be recognized and blocked", httpsPolicy.isRedirectStatus(302))
@@ -769,7 +769,7 @@ class V04HardeningTest {
             if (host == "127.0.0.1") {
                 listOf(InetAddress.getByName("127.0.0.1"))
             } else {
-                listOf(InetAddress.getByAddress(byteArrayOf(93, 184.toByte(), 216.toByte(), 34)))
+                listOf(InetAddress.getByAddress(byteArrayOf(203.toByte(), 0, 113, 34)))
             }
         }
         val repo = CopilotConfigRepository(prefsStore = prefs, secretStore = secrets, urlPolicy = policy)
@@ -1084,7 +1084,7 @@ class V04HardeningTest {
         assertEquals("echo hi", pollAfterRestart.items[0].text)
 
         // Independent long-poll concurrency limit (max=2 -> 3rd concurrent poller gets HTTP 429)
-        val token = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+        val token = "abcdef01".repeat(8)
         val stopMgr = EmergencyStopManager(lingerMs = 0L)
         val port = ServerSocket(0).use { it.localPort }
         val server = LocalHttpServer(

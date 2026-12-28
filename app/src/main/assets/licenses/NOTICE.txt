@@ -1,0 +1,10 @@
+PicoCU 0.6.4
+
+Android runtime components from JetBrains and the Kotlin contributors
+Kotlin standard library 2.4.21 (https://github.com/JetBrains/kotlin)
+JetBrains annotations 23.0.0 (https://github.com/JetBrains/java-annotations)
+kotlinx.coroutines Android and core 1.11.0 (https://github.com/Kotlin/kotlinx.coroutines)
+kotlinx.serialization JSON and core 1.8.0 (https://github.com/Kotlin/kotlinx.serialization)
+
+Copyright JetBrains s.r.o. and respective contributors.
+Licensed under Apache License 2.0. See Apache-2.0.txt in this directory.

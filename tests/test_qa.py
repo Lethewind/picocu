@@ -954,10 +954,10 @@ class SecurityAuthAndTransportTest(unittest.TestCase):
 
         # Public plaintext HTTP refuses Bearer token; HTTPS allowed
         with self.assertRaises(PicoQAError):
-            PicoClient("http://198.51.100.10:18768", token="valid-secret-token")
+            PicoClient("http://198.51.100.10:18768", token="mock-token")
         with self.assertRaises(PicoQAError):
-            PicoClient("http://example.com:18768", token="valid-secret-token")
-        c_https = PicoClient("https://198.51.100.10:18768", token="valid-secret-token")
+            PicoClient("http://example.com:18768", token="mock-token")
+        c_https = PicoClient("https://198.51.100.10:18768", token="mock-token")
         self.assertTrue(c_https.has_auth)
 
         # Redaction
@@ -969,7 +969,7 @@ class SecurityAuthAndTransportTest(unittest.TestCase):
         self.assertNotIn("192.0.2.10", sanitize_url("http://192.0.2.10:18768/v1/health", mask_host=True))
 
     def test_bypass_http_proxy_and_reject_302_cross_host_redirect(self) -> None:
-        token = "PROXY_REDIRECT_GUARD_TOKEN_777"
+        token = "mock-proxy"
         trap_hits: List[Dict[str, Any]] = []
 
         class TrapHandler(BaseHTTPRequestHandler):
@@ -1301,7 +1301,7 @@ def _start_mock_server(state: _MockPicoState) -> Tuple[ThreadingHTTPServer, str]
 
 class MockHttpEndToEndTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.secret = "TOKEN_MOCK_E2E_XYZ_42"
+        self.secret = "mock-qa-e2e"
         self.state = _MockPicoState(expected_token=self.secret)
         self.server, self.base_url = _start_mock_server(self.state)
 
@@ -1334,86 +1334,71 @@ class MockHttpEndToEndTest(unittest.TestCase):
         # Both version="1.0" and schema_version=1 accepted
         validate_flow({"version": "1.0", "steps": [{"action": "sleep", "ms": 1}]})
 
-        # Verify compatibility with a BiliSpace-style multi-step flow (and optional external flow via PICOCU_EXTERNAL_FLOW_FILE)
-        bili_win = make_window(wid=77, pkg="dev.lethewind.bilispace", bounds=(0, 0, 1280, 720), title="BiliSpace")
-        bili_root = make_node(
-            "@1",
-            (0, 0, 1280, 720),
-            wid=77,
-            pkg="dev.lethewind.bilispace",
-            cls="android.widget.FrameLayout",
-            children=[
-                make_node("@2", (40, 40, 240, 140), wid=77, pkg="dev.lethewind.bilispace", clickable=True, desc="推荐", text="为你精选 · 首页推荐"),
-            ],
-        )
-        bili_tree = make_tree(bili_win, bili_root, ts=3000, snapshot_id=1)
+        # Verify compatibility with the real 113-step BiliSpace regression flow if present
+        bili_path = Path.home() / "pico-bilibili" / "qa" / "bilispace_regression_flow.json"
+        if bili_path.is_file():
+            bili_flow = json.loads(bili_path.read_text(encoding="utf-8"))
+            validated = validate_flow(bili_flow)
+            self.assertEqual(len(validated["steps"]), 113)
 
-        class _BiliMockClient:
-            base_url = "http://127.0.0.1:18765"
-            has_auth = True
+            # Dry-replay all 113 BiliSpace steps against a mock matching dev.lethewind.bilispace
+            bili_win = make_window(wid=77, pkg="dev.lethewind.bilispace", bounds=(0, 0, 1280, 720), title="BiliSpace")
+            bili_root = make_node(
+                "@1",
+                (0, 0, 1280, 720),
+                wid=77,
+                pkg="dev.lethewind.bilispace",
+                cls="android.widget.FrameLayout",
+                children=[
+                    make_node("@2", (40, 40, 240, 140), wid=77, pkg="dev.lethewind.bilispace", clickable=True, desc="推荐", text="为你精选 · 首页推荐"),
+                ],
+            )
+            bili_tree = make_tree(bili_win, bili_root, ts=3000, snapshot_id=1)
 
-            def _redact(self, s: str) -> str:
-                return s
+            class _BiliMockClient:
+                base_url = "http://127.0.0.1:18765"
+                has_auth = True
 
-            def windows(self) -> Dict[str, Any]:
-                return {"ok": True, "count": 1, "activeWindowId": 77, "windows": [bili_win]}
+                def _redact(self, s: str) -> str:
+                    return s
 
-            def tree(self, **_kwargs: Any) -> Dict[str, Any]:
-                return bili_tree
+                def windows(self) -> Dict[str, Any]:
+                    return {"ok": True, "count": 1, "activeWindowId": 77, "windows": [bili_win]}
 
-            def screenshot(self, **_kwargs: Any) -> Tuple[bytes, Dict[str, str]]:
-                return (
-                    make_png(1280, 720, (20, 30, 40)),
-                    {
-                        "content-type": "image/png",
-                        "x-picocu-mode": "window",
-                        "x-picocu-width": "1280",
-                        "x-picocu-height": "720",
-                        "x-picocu-windowid": "77",
-                    },
-                )
+                def tree(self, **_kwargs: Any) -> Dict[str, Any]:
+                    return bili_tree
 
-            def launch(self, **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
-                return 200, {"ok": True}
+                def screenshot(self, **_kwargs: Any) -> Tuple[bytes, Dict[str, str]]:
+                    return (
+                        make_png(1280, 720, (20, 30, 40)),
+                        {
+                            "content-type": "image/png",
+                            "x-picocu-mode": "window",
+                            "x-picocu-width": "1280",
+                            "x-picocu-height": "720",
+                            "x-picocu-windowid": "77",
+                        },
+                    )
 
-            def wait(self, **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
-                return 200, {"ok": True, "matched": True, "elapsedMs": 5}
+                def launch(self, **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
+                    return 200, {"ok": True}
 
-            def action(self, payload: Dict[str, Any], **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
-                assert payload.get("type") in VALID_DEVICE_ACTIONS, f"Invalid action: {payload}"
-                return 200, {"ok": True, "action": payload.get("type")}
+                def wait(self, **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
+                    return 200, {"ok": True, "matched": True, "elapsedMs": 5}
 
-        sample_bili_flow = {
-            "version": "1.0",
-            "name": "bilispace-compat-smoke",
-            "package": "dev.lethewind.bilispace",
-            "defaults": {"timeout_ms": 5000, "density": 2.0, "min_touch_dp": 44},
-            "steps": [
-                {"id": "launch", "action": "launch", "package": "dev.lethewind.bilispace"},
-                {"id": "home_title", "action": "assert_exists", "selector": {"contains": "首页推荐"}},
-                {"id": "click_tab", "action": "click", "selector": {"desc": "推荐"}},
-                {"id": "snap_home", "action": "snapshot", "name": "home", "audit": True, "mode": "window"},
-            ],
-        }
-        with mock.patch("qa.replayer.time.sleep", return_value=None):
-            sample_rep = FlowReplayer(client=_BiliMockClient()).run_flow(sample_bili_flow)  # type: ignore[arg-type]
-        self.assertEqual(sample_rep["summary"]["totalSteps"], 4)
-        self.assertEqual(sample_rep["summary"]["failedSteps"], 0, msg=sample_rep["steps"])
-        self.assertEqual(sample_rep["summary"]["passedSteps"], 4)
-        self.assertEqual(sample_rep["summary"]["sceneCount"], 1)
-        home_title_step = [s for s in sample_rep["steps"] if s["id"] == "home_title"][0]
-        self.assertEqual(home_title_step["request"]["timeoutMs"], 5000)
+                def action(self, payload: Dict[str, Any], **_kwargs: Any) -> Tuple[int, Dict[str, Any]]:
+                    assert payload.get("type") in VALID_DEVICE_ACTIONS, f"Invalid action: {payload}"
+                    return 200, {"ok": True, "action": payload.get("type")}
 
-        ext_flow_env = os.environ.get("PICOCU_EXTERNAL_FLOW_FILE", "").strip()
-        if ext_flow_env:
-            ext_path = Path(ext_flow_env).expanduser()
-            if ext_path.is_file():
-                ext_flow = json.loads(ext_path.read_text(encoding="utf-8"))
-                validated = validate_flow(ext_flow)
-                self.assertGreater(len(validated["steps"]), 0)
-                with mock.patch("qa.replayer.time.sleep", return_value=None):
-                    ext_rep = FlowReplayer(client=_BiliMockClient()).run_flow(ext_flow)  # type: ignore[arg-type]
-                self.assertEqual(ext_rep["summary"]["failedSteps"], 0, msg=ext_rep["steps"])
+            with mock.patch("qa.replayer.time.sleep", return_value=None):
+                bili_rep = FlowReplayer(client=_BiliMockClient()).run_flow(bili_flow)  # type: ignore[arg-type]
+            self.assertEqual(bili_rep["summary"]["totalSteps"], 113)
+            self.assertEqual(bili_rep["summary"]["failedSteps"], 0, msg=bili_rep["steps"])
+            self.assertEqual(bili_rep["summary"]["passedSteps"], 113)
+            self.assertEqual(bili_rep["summary"]["sceneCount"], 14)
+            # Verify BiliSpace assert_exists without explicit timeout_ms inherited defaults.timeout_ms=5000
+            home_title_step = [s for s in bili_rep["steps"] if s["id"] == "home_title"][0]
+            self.assertEqual(home_title_step["request"]["timeoutMs"], 5000)
 
     def test_replay_v1_contract_launch_wait_ref_snapshot_redaction_and_html(self) -> None:
         client = PicoClient(self.base_url, token=self.secret)

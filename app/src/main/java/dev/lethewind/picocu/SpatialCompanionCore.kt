@@ -22,10 +22,6 @@ object SpatialPlatformDetector {
     data class PlatformSignals(
         val manufacturer: String? = null,
         val brand: String? = null,
-        val model: String? = null,
-        val device: String? = null,
-        val board: String? = null,
-        val sdkInt: Int = 0,
         val spatialBuildPlatform: Boolean = false,
         val hasSpatialContainerManager: Boolean = false,
     )
@@ -36,8 +32,7 @@ object SpatialPlatformDetector {
         }
         val mfg = signals.manufacturer?.trim()?.lowercase(Locale.ROOT).orEmpty()
         val brand = signals.brand?.trim()?.lowercase(Locale.ROOT).orEmpty()
-        val isPicoVendor = mfg == "pico" || brand == "pico" || mfg.contains("picoxr") || brand.contains("picoxr")
-        return isPicoVendor
+        return mfg == "pico" || brand == "pico" || mfg.contains("picoxr") || brand.contains("picoxr")
     }
 
     fun isPicoSpatialOs(): Boolean = isPicoSpatialOs(collectRuntimeSignals())
@@ -64,10 +59,6 @@ object SpatialPlatformDetector {
         return PlatformSignals(
             manufacturer = runCatching { Build.MANUFACTURER }.getOrNull(),
             brand = runCatching { Build.BRAND }.getOrNull(),
-            model = runCatching { Build.MODEL }.getOrNull(),
-            device = runCatching { Build.DEVICE }.getOrNull(),
-            board = runCatching { Build.BOARD }.getOrNull(),
-            sdkInt = runCatching { Build.VERSION.SDK_INT }.getOrDefault(0),
             spatialBuildPlatform = spatialBuild,
             hasSpatialContainerManager = hasContainerMgr,
         )

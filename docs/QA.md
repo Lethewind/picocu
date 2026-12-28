@@ -1,4 +1,4 @@
-# PicoCU Spatial QA Suite (`pico-qa`)
+# PicoCU v0.6.4 Spatial QA Suite (`pico-qa`)
 
 面向 PICO OS / Android XR 的零依赖空间 UI 自动巡检、语义录制回放与离线视觉报告套件。
 
@@ -50,11 +50,11 @@
   --json-out ./audit_report.json
 ```
 
-支持直接附带基线目录进行前后视觉回归对比（使用 RFC5737 示例地址与 LAN 端口 `18768`）：
+支持直接附带基线目录进行前后视觉回归对比（示例使用本机转发端口 18767，LAN 需替换为实际私网地址与端口 18768）：
 
 ```bash
 ./bin/pico-qa audit \
-  --url http://192.0.2.10:18768 \
+  --url http://127.0.0.1:18767 \
   --token-file ~/.config/picocu/token \
   --baseline ./baselines/v1 \
   --out ./audit_diff.html \

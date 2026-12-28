@@ -368,7 +368,7 @@ class V05IntegrationTest {
             whResetJob!!.join()
             assertEquals(1, resetHits.size)
             assertEquals("/session/reset", resetHits[0].first)
-            assertTrue(resetHits[0].second.contains("\"all\":true"))
+            assertEquals("""{"all":true}""", resetHits[0].second)
             assertTrue(resetHits[0].third?.startsWith("sha256=") == true)
 
             // 2. MCP Bridge backend: clearHistoryWithRemoteReset resets local MCP session & posts /session/reset
@@ -393,6 +393,7 @@ class V05IntegrationTest {
             mcpResetJob!!.join()
             assertEquals(2, resetHits.size)
             assertEquals("/session/reset", resetHits[1].first)
+            assertEquals("""{"all":true}""", resetHits[1].second)
             assertTrue(resetHits[1].third?.startsWith("Bearer ") == true)
 
             // 3. Unreachable server: network failure is ignored cleanly without throwing or blocking
@@ -420,15 +421,16 @@ class V05IntegrationTest {
     }
 
     @Test
-    fun version050ContractsPreviewHistoryCountAndStaleSnapshotProtectionHold() = runBlocking {
+    fun releaseVersionPreviewHistoryCountAndStaleSnapshotProtectionHold() = runBlocking {
         // Compiled build constants (real BuildConfig values, not source string grep)
-        assertEquals("0.5.0", BuildConfig.VERSION_NAME)
-        assertEquals(8, BuildConfig.VERSION_CODE)
+        assertEquals("0.6.4", BuildConfig.VERSION_NAME)
+        assertEquals(12, BuildConfig.VERSION_CODE)
 
         // New version string passes redaction untouched, while private IPs & tokens stay redacted
-        assertEquals("v0.5.0 · API 35", SpatialUiLogic.redactPrivateHosts("v0.5.0 · API 35"))
-        assertFalse(SpatialUiLogic.redactPrivateHosts("http://192.168.10.22:8787").contains("192.168.10.22"))
-        assertEquals("abcd••••wxyz", SpatialUiLogic.maskTokenPreview("abcd1234567890wxyz"))
+        val versionLabel = "v${BuildConfig.VERSION_NAME} · API 35"
+        assertEquals(versionLabel, SpatialUiLogic.redactPrivateHosts(versionLabel))
+        assertFalse(SpatialUiLogic.redactPrivateHosts("http://192.168.0.0:8787").contains("192.168.0.0"))
+        assertEquals("SHA256-b0d3131d", SpatialUiLogic.maskTokenPreview("abcd1234567890wxyz"))
 
         // P2-7: SendPreview explicitly discloses attached history turns in formatted preview text
         val observedPreviews = CopyOnWriteArrayList<SendPreview>()

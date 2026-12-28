@@ -1,5 +1,7 @@
 package dev.lethewind.picocu
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -362,6 +364,8 @@ data class WaitRequest(
     val gone: Boolean = false,
     val timeoutMs: Long = 5000,
     val pollMs: Long = 150,
+    /** Set false to probe for a hidden selector match without returning its contents. */
+    val visibleOnly: Boolean = true,
 )
 
 @Serializable
@@ -441,11 +445,10 @@ data class ClipboardWriteResponse(
 
 @Serializable
 data class HealthResponse(
-    val ok: Boolean,
     val version: String,
     val versionCode: Int,
     val sdkInt: Int,
-    val serviceConnected: Boolean,
+    val serviceLifecycle: ServiceLifecycle,
     val listenAddress: String,
     val lanEnabled: Boolean,
     val lanPort: Int,
@@ -461,7 +464,25 @@ data class HealthResponse(
     val controlState: String = ControlState.IDLE.name,
     val emergencyStopped: Boolean = false,
     val features: List<String> = emptyList(),
-)
+) {
+    val serviceConnected: Boolean = !serviceLifecycle.bindingAbnormal
+    val ok: Boolean = serviceConnected && windowCount > 0
+    val healthStatus: String = when {
+        !serviceConnected -> "unhealthy"
+        windowCount == 0 -> "degraded"
+        else -> "healthy"
+    }
+    val errorCode: String? = when {
+        !serviceConnected -> "ACCESSIBILITY_SERVICE_UNBOUND"
+        windowCount == 0 -> serviceLifecycle.lastAnomalyReason ?: "ACCESSIBILITY_WINDOWS_EMPTY"
+        else -> null
+    }
+    val hint: String? = when {
+        !serviceConnected -> "请在系统设置中重新开启 PicoCU 无障碍服务，再运行 pico-cu status。"
+        windowCount == 0 -> "请唤醒并解锁设备，打开应用窗口后重试 pico-cu status。若仍无窗口，请关闭再开启 PicoCU 无障碍服务。"
+        else -> null
+    }
+}
 
 @Serializable
 data class LaunchRequest(
@@ -559,6 +580,10 @@ data class ErrorResponse(
     val errorCode: String? = null,
     val ruleId: String? = null,
     val retryable: Boolean? = null,
+    /** Original platform code when the public error is a sensitive-screen refusal (403). */
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault(EncodeDefault.Mode.NEVER)
+    val screenshotCode: Int? = null,
 )
 
 @Serializable

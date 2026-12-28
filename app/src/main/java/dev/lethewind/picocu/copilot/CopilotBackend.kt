@@ -1,5 +1,6 @@
 package dev.lethewind.picocu.copilot
 
+import dev.lethewind.picocu.BuildConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.InternalCoroutinesApi
 import kotlinx.coroutines.currentCoroutineContext
@@ -7,6 +8,8 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.job
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.net.HttpURLConnection
@@ -147,12 +150,20 @@ internal object CopilotHttpSupport {
     const val MAX_RESPONSE_BYTES: Int = 1_048_576 // 1 MiB
     const val MAX_RETRIES: Int = 1
     const val DEFAULT_RETRY_DELAY_MS: Long = 250L
-    const val USER_AGENT: String = "PicoCU-Copilot/0.5.0"
+    const val USER_AGENT: String = "PicoCU-Copilot/${BuildConfig.VERSION_NAME}"
 
     val json: Json = Json {
         ignoreUnknownKeys = true
         isLenient = false
         encodeDefaults = true
+    }
+
+    fun sessionResetBody(sessionId: String?, clearAll: Boolean): ByteArray? {
+        val id = sessionId?.trim()
+        if (!clearAll && id.isNullOrEmpty()) return null
+        return buildJsonObject {
+            if (clearAll) put("all", true) else put("sessionId", id)
+        }.toString().toByteArray(StandardCharsets.UTF_8)
     }
 
     const val UNTRUSTED_SCREEN_SYSTEM_NOTE: String =

@@ -22,6 +22,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.io.FileInputStream
 import java.security.MessageDigest
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -55,6 +56,13 @@ sealed class SigningPolicyResult {
 object InstallGuard {
     const val AUTO_CONFIRM_PACKAGE_PREFIX = "dev.lethewind."
     const val AUTO_CONFIRM_TIMEOUT_MS = 20_000L
+
+    internal fun matchesInstallCallback(
+        expectedAction: String,
+        expectedSession: Int,
+        action: String?,
+        session: Int,
+    ): Boolean = action == expectedAction && session == expectedSession
 
     private val VALID_PACKAGE_REGEX = Regex("^[a-zA-Z][a-zA-Z0-9_]*(\\.[a-zA-Z][a-zA-Z0-9_]*)+$")
 
@@ -484,7 +492,7 @@ class ApkInstaller(
                 setSize(apkFile.length())
             }
             val sessionId = installer.createSession(params)
-            val actionName = "dev.lethewind.picocu.INSTALL_SESSION_$sessionId"
+            val actionName = "${service.packageName}.INSTALL_SESSION_${UUID.randomUUID()}"
             val resultDeferred = CompletableDeferred<SessionOutcome>()
             val confirmClicks = AtomicInteger(0)
             var sessionSucceeded = false
@@ -493,6 +501,8 @@ class ApkInstaller(
 
             val receiver = object : BroadcastReceiver() {
                 override fun onReceive(ctx: Context, intent: Intent) {
+                    val resultSession = intent.getIntExtra(PackageInstaller.EXTRA_SESSION_ID, -1)
+                    if (!InstallGuard.matchesInstallCallback(actionName, sessionId, intent.action, resultSession)) return
                     val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
                     val msg = intent.getStringExtra(PackageInstaller.EXTRA_STATUS_MESSAGE)
                     when (status) {
@@ -531,8 +541,8 @@ class ApkInstaller(
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     service.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
                 } else {
-                    @Suppress("DEPRECATION")
-                    service.registerReceiver(receiver, filter)
+                    val permission = "${service.packageName}.permission.INSTALL_CALLBACK"
+                    service.registerReceiver(receiver, filter, permission, null)
                 }
                 receiverRegistered = true
 

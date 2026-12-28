@@ -51,7 +51,7 @@ class LanDiscoveryServerTest {
             service = "picocu",
             version = "0.3.0",
             port = 18768,
-            model = "PICO XR",
+            model = "PICO Example",
             sdkInt = 34,
             serviceConnected = true,
             deviceIp = deviceIp,
@@ -67,7 +67,7 @@ class LanDiscoveryServerTest {
         val decoded = DiscoveryProtocol.decodeResponse(encoded)
         assertNotNull(decoded)
         assertEquals(payload, decoded)
-        assertEquals("PicoCU-PICOXR", DiscoveryProtocol.sanitizeNsdServiceName("PICO XR!@#"))
+        assertEquals("PicoCU-PICOExample", DiscoveryProtocol.sanitizeNsdServiceName("PICO Example!@#"))
     }
 
     @Test
@@ -103,7 +103,7 @@ class LanDiscoveryServerTest {
                     service = "picocu",
                     version = "0.2.1",
                     port = 18768,
-                    model = "PICO XR",
+                    model = "PICO Example",
                     sdkInt = 34,
                     serviceConnected = true,
                 )

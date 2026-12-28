@@ -27,6 +27,7 @@ _MCP_DIR = _REPO_ROOT / "mcp"
 if str(_MCP_DIR) not in sys.path:
     sys.path.insert(0, str(_MCP_DIR))
 
+from server import SERVER_VERSION
 from client import (  # noqa: E402
     DEFAULT_PICOCU_URL,
     PicoCuClient,
@@ -186,6 +187,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="pico-type",
         description="Push UTF-8 text, long URLs, or clipboard content into the headset's currently focused field.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {SERVER_VERSION}")
     parser.add_argument(
         "text",
         nargs="*",
