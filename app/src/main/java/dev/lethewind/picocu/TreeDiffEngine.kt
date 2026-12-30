@@ -261,6 +261,7 @@ class TreeDiffEngine(private val maxSnapshots: Int = DEFAULT_MAX_SNAPSHOTS) {
                 "# Snapshot ${diff.snapshotId} (base=${diff.baseSnapshotId}, diff=${diff.diffMode}, nodes=${diff.totalNodes}, " +
                     "added=${diff.added.size}, removed=${diff.removed.size}, changed=${diff.changed.size})",
             )
+            for (w in diff.windowStates) appendLine(UiTreeExtractor.formatCompactWindow(w))
             if (diff.removed.isNotEmpty()) appendLine("- ${diff.removed.joinToString(" ")}")
             for (n in diff.changed) appendLine("~ ${UiTreeExtractor.formatCompactNode(n.toNode())} parent=${n.parentRef ?: "-"}")
             for (n in diff.added) appendLine("+ ${UiTreeExtractor.formatCompactNode(n.toNode())} parent=${n.parentRef ?: "-"}")

@@ -30,7 +30,7 @@ except ImportError:  # pragma: no cover - direct script execution fallback
 
 PROTOCOL_VERSION = "2024-11-05"
 SERVER_NAME = "picocu-mcp"
-SERVER_VERSION = "0.6.4"
+SERVER_VERSION = "0.6.5"
 
 JSONRPC_PARSE_ERROR = -32700
 JSONRPC_INVALID_REQUEST = -32600
@@ -107,7 +107,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "picocu_windows",
-        "description": "List all spatial and interactive windows currently visible on the PICO / Android XR headset.",
+        "description": (
+            "List windows with windowId, role, type, layer, bounds, focused, active, package and coordinateSpace. "
+            "When coordinateSpace is not screen, never use the bounds for gestures. Click by selector with windowId."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -121,6 +124,11 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "windowId": {"type": "integer", "description": "Target window ID (optional)."},
+                "role": {
+                    "type": "string",
+                    "enum": ["main", "subwindow", "popup", "input_method", "system", "overlay", "unknown"],
+                    "description": "Only windows with this role. Combines with windowId and pkg. Requires device 0.6.5.",
+                },
                 "pkg": {"type": "string", "description": "Filter by package name (optional)."},
                 "interactiveOnly": {
                     "type": "boolean",
@@ -305,7 +313,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     },
     {
         "name": "picocu_click",
-        "description": "Click or long-click a UI node by @ref/selector, or tap screen coordinates (x, y).",
+        "description": (
+            "Click or long-click a UI node by @ref/selector, or tap screen coordinates (x, y). "
+            "With x/y, windowId refuses the tap unless it lands inside that window's confirmed screen bounds."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": _merge_props(
@@ -390,6 +401,10 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
                 "endRadius": {"type": "number", "description": "Ending half-distance for pinch."},
                 "durationMs": {"type": "integer", "minimum": 1, "description": "Gesture duration in milliseconds."},
                 "displayId": {"type": "integer", "minimum": 0, "description": "Target display ID (default 0).", "default": 0},
+                "windowId": {
+                    "type": "integer",
+                    "description": "Refuse unless the gesture stays inside this window's confirmed screen bounds.",
+                },
             },
             "required": ["type"],
             "additionalProperties": False,
@@ -743,6 +758,7 @@ class PicoCuMcpServer:
             visible_only=args.get("visibleOnly"),
             since_snapshot=args.get("sinceSnapshot"),
             fmt=fmt,
+            role=args.get("role"),
         )
         if fmt == "compact" and isinstance(data.get("tree"), str):
             return _json_text_content(_annotate_untrusted_text(data["tree"])), False
@@ -895,6 +911,7 @@ class PicoCuMcpServer:
             end_radius=args.get("endRadius"),
             duration_ms=args.get("durationMs"),
             display_id=int(args.get("displayId", 0)),
+            window_id=args.get("windowId"),
         )
         return _json_text_content(data), not bool(data.get("ok", True))
 

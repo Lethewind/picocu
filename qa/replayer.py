@@ -262,6 +262,11 @@ def _resolve_relative_xy(
     rx: float,
     ry: float,
 ) -> Tuple[float, float, Dict[str, int]]:
+    space = win.get("coordinateSpace")
+    if space is not None and space != "screen":
+        raise PicoQAError(
+            f"Target window {win.get('id')} uses {space} coordinates; use a selector with windowId instead of relative coordinates"
+        )
     bounds = win.get("bounds") if isinstance(win.get("bounds"), dict) else {}
     left = int(bounds.get("left", 0))
     top = int(bounds.get("top", 0))
@@ -275,7 +280,17 @@ def _resolve_relative_xy(
     clamped_ry = max(0.0, min(1.0, float(ry)))
     x = round(left + clamped_rx * width, 1)
     y = round(top + clamped_ry * height, 1)
+    if space is not None:
+        # The device treats right and bottom as exclusive for window-bound gestures.
+        x, y = min(x, right - 1), min(y, bottom - 1)
     return x, y, {"left": left, "top": top, "right": right, "bottom": bottom}
+
+
+def _bind_window(payload: Dict[str, Any], win: Optional[Dict[str, Any]]) -> None:
+    """Let 0.6.5+ devices recheck the window, and route the gesture to that window's display."""
+    if win is not None and win.get("coordinateSpace") is not None:
+        payload["windowId"] = win.get("id")
+        payload.setdefault("displayId", win.get("displayId", 0))
 
 
 def _detect_magic_image_mime(data: bytes) -> Optional[str]:
@@ -968,6 +983,7 @@ class FlowReplayer:
                 }
                 if step_display_id is not None:
                     tap_payload["displayId"] = step_display_id
+                _bind_window(tap_payload, win)
                 status, resp = self.client.action(tap_payload)
                 ok = status < 400 and bool(resp.get("ok", False))
                 base["request"] = tap_payload
@@ -1106,6 +1122,7 @@ class FlowReplayer:
             }
             if step_display_id is not None:
                 payload["displayId"] = step_display_id
+            _bind_window(payload, win)
             status, resp = self.client.action(payload)
             ok = status < 400 and bool(resp.get("ok", False))
             base["request"] = payload
@@ -1285,6 +1302,7 @@ class FlowReplayer:
                     f"(pkg={target_pkg!r}, windowId={target_wid!r}); refusing to fall back to active window"
                 )
 
+        _bind_window(payload, win)
         if gtype in ("tap", "double_tap", "long_press"):
             rx = step.get("rel_x") if step.get("rel_x") is not None else step.get("rx")
             ry = step.get("rel_y") if step.get("rel_y") is not None else step.get("ry")

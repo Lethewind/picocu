@@ -51,11 +51,22 @@ from device_contract import (
     BRIDGE_ERRORS,
     DEVICE_PORT,
     LOCAL_ADB_PORT,
+    RELAY_READY_MARKER,
+    SSH_TIMEOUT_DEFAULT,
+    SSH_TIMEOUT_MAX,
+    SSH_TIMEOUT_MIN,
     bridge_connection_code,
     bridge_details,
     bridge_error,
+    classify_ssh_failure,
     complete_xr_image as _complete_xr_image,
     diagnose_health as _diagnose_health,
+    has_window_bound_gesture,
+    parse_ssh_timeout,
+    tunnel_error,
+    WINDOW_ROLES,
+    window_gesture_error,
+    window_metadata_error,
     xr_capture_kind as _xr_capture_kind,
     xr_error,
     xr_image_size as _xr_image_size,
@@ -91,7 +102,7 @@ DEFAULT_SNAPSHOT_FILE = os.environ.get(
 )
 COMPACT_SNAPSHOT_RE = re.compile(r"^#\s*Snapshot\s+(\d+)\b", re.MULTILINE)
 
-CLI_VERSION = "0.6.4"
+CLI_VERSION = "0.6.5"
 LAN_DEVICE_PORT = 18768
 DISCOVERY_UDP_PORT = 18769
 DISCOVERY_PROBE_V2_PREFIX = "PICOCU_DISCOVER_V2:"
@@ -100,10 +111,12 @@ DISCOVERY_PROBE_V2_PREFIX = "PICOCU_DISCOVER_V2:"
 EXIT_ADB_NO_DEVICE = 10
 EXIT_ADB_FORWARD_FAILED = 11
 EXIT_ADB_BRIDGE_UNREACHABLE = 12
+EXIT_ADB_UNAUTHORIZED = 13
 ADB_UNAVAILABLE_EXIT_CODES = {
     EXIT_ADB_NO_DEVICE,
     EXIT_ADB_FORWARD_FAILED,
     EXIT_ADB_BRIDGE_UNREACHABLE,
+    EXIT_ADB_UNAUTHORIZED,
 }
 
 HOST_PORT_BY_TARGET = {
@@ -227,13 +240,22 @@ _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class PicoCuError(RuntimeError):
-    pass
+    # Fixed, address-free connection diagnosis added to CLI error output.
+    diagnosis: dict[str, Any] | None = None
 
 
 class SubprocessTimeoutError(PicoCuError):
     """Raised when an external subprocess (ssh/scp/adb) times out without leaking command/secrets."""
 
     stage: str | None = None
+
+
+class TunnelError(PicoCuError):
+    """The SSH hop failed, so the headset's state is unknown and LAN fallback via the relay is pointless."""
+
+    def __init__(self, stage: str, reason: str | None = None, ssh_timeout: int | None = None):
+        self.diagnosis = tunnel_error(stage, reason, ssh_timeout)
+        super().__init__(self.diagnosis["error"])
 
 
 class AdbUnavailableError(PicoCuError):
@@ -547,7 +569,7 @@ def _run_subprocess_safe(
         error = SubprocessTimeoutError("{} timed out after {}s".format(label, timeout))
         # Preserve only known phase markers, never the partial command output.
         if isinstance(exc.stdout, bytes):
-            stages = re.findall(rb"===PICOCU_STAGE===(XR_WAIT|XR_PULL)===", exc.stdout)
+            stages = re.findall(rb"===PICOCU_STAGE===(RELAY_READY|XR_WAIT|XR_PULL)===", exc.stdout)
             if stages:
                 error.stage = stages[-1].decode("ascii")
         raise error from None
@@ -565,14 +587,44 @@ def _run_subprocess_safe(
         raise PicoCuError("{} failed to start: {}".format(label, e)) from None
 
 
+ADB_TUNNEL_STAGES: dict[Any, str] = {
+    "NO_DEVICE": "adb_target_offline",
+    EXIT_ADB_NO_DEVICE: "adb_target_offline",
+    "UNAUTHORIZED": "adb_unauthorized",
+    EXIT_ADB_UNAUTHORIZED: "adb_unauthorized",
+    "FORWARD_FAILED": "forward_bind_failed",
+    EXIT_ADB_FORWARD_FAILED: "forward_bind_failed",
+}
+# Set by --ssh-timeout. The environment variable applies when it is None.
+_ssh_timeout_override: int | None = None
+
+
+def resolve_ssh_timeout() -> int:
+    if _ssh_timeout_override is not None:
+        return _ssh_timeout_override
+    raw = os.environ.get("PICOCU_SSH_TIMEOUT", "").strip()
+    try:
+        return parse_ssh_timeout(raw) if raw else SSH_TIMEOUT_DEFAULT
+    except ValueError as exc:
+        raise PicoCuError("Invalid PICOCU_SSH_TIMEOUT. {}".format(exc)) from None
+
+
+def _ssh_timeout_arg(raw: str) -> int:
+    try:
+        return parse_ssh_timeout(raw)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
 class RelayTransport:
     """Optional SSH/SCP adapter. Local targets never initialize this transport."""
 
-    def __init__(self, host: str, config: str):
+    def __init__(self, host: str, config: str, ssh_timeout: int | None = None):
         if not host or host.startswith("-") or any(c.isspace() for c in host):
             raise PicoCuError("Configure PICOCU_SSH_HOST for the optional relay or use --target local")
         self.host = host
-        self.options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]
+        self.ssh_timeout = resolve_ssh_timeout() if ssh_timeout is None else ssh_timeout
+        self.options = ["-o", "BatchMode=yes", "-o", "ConnectTimeout={}".format(self.ssh_timeout)]
         if os.environ.get("PICOCU_SSH_CONFIG") or Path(config).is_file():
             self.options = ["-F", config] + self.options
 
@@ -587,6 +639,7 @@ class RelayTransport:
         (`powershell -NoProfile -NonInteractive -Command -`), NEVER via -EncodedCommand
         or command-line arguments, preventing token exposure in process listings.
         """
+        script = "Write-Output '{}'\n".format(RELAY_READY_MARKER) + script
         script_b64 = base64.b64encode(script.encode("utf-8")).decode("ascii")
         stdin_payload = (
             "$__p='{}';"
@@ -599,22 +652,36 @@ class RelayTransport:
             self.host,
             "powershell -NoProfile -NonInteractive -Command -",
         ]
-        rc, stdout_b, stderr_b = _run_subprocess_safe(
-            cmd,
-            input_bytes=stdin_payload,
-            timeout=timeout,
-            label="Windows relay SSH/PowerShell",
-            secrets_to_redact=secrets_to_redact,
-        )
+        try:
+            rc, stdout_b, stderr_b = _run_subprocess_safe(
+                cmd,
+                input_bytes=stdin_payload,
+                # A slow login must not consume the time reserved for the remote command.
+                timeout=timeout + self.ssh_timeout,
+                label="Windows relay SSH/PowerShell",
+                secrets_to_redact=secrets_to_redact,
+            )
+        except SubprocessTimeoutError as exc:
+            if exc.stage is None:
+                raise TunnelError("jump_host_timeout", "handshake_timeout", self.ssh_timeout) from None
+            raise
         stdout = stdout_b.decode("utf-8", errors="replace")
         stderr = stderr_b.decode("utf-8", errors="replace")
 
         adb_status = _extract_marker(stdout, "===ADB_STATUS===", "===ADB_STATUS_END===")
-        if adb_status in ("NO_DEVICE", "FORWARD_FAILED", "BRIDGE_UNREACHABLE") or rc in ADB_UNAVAILABLE_EXIT_CODES:
-            raise AdbUnavailableError(
+        if adb_status in ("NO_DEVICE", "UNAUTHORIZED", "FORWARD_FAILED", "BRIDGE_UNREACHABLE") \
+                or rc in ADB_UNAVAILABLE_EXIT_CODES:
+            error = AdbUnavailableError(
                 "ADB unavailable on Windows relay (status={}, rc={})".format(adb_status or "UNKNOWN", rc)
             )
+            stage = ADB_TUNNEL_STAGES.get(adb_status) or ADB_TUNNEL_STAGES.get(rc)
+            if stage:
+                error.diagnosis = tunnel_error(stage)
+            raise error
 
+        # OpenSSH reserves 255 for its own failures. Once the marker arrived, the login had succeeded.
+        if rc == 255 and RELAY_READY_MARKER not in stdout:
+            raise TunnelError(*classify_ssh_failure(stderr), self.ssh_timeout)
         if rc != 0 and "===PICOCU_START===" not in stdout:
             raise PicoCuError("Windows relay SSH/PowerShell failed (rc={})".format(rc))
         return rc, stdout, stderr
@@ -626,11 +693,13 @@ class RelayTransport:
             str(Path(local_path).resolve()),
             "{}:{}".format(self.host, remote_rel_name),
         ]
-        rc, _, _ = _run_subprocess_safe(
+        rc, _, stderr_b = _run_subprocess_safe(
             cmd,
-            timeout=timeout,
+            timeout=timeout + self.ssh_timeout,
             label="scp to Windows relay",
         )
+        if rc == 255:
+            raise TunnelError(*classify_ssh_failure(stderr_b.decode("utf-8", errors="replace")), self.ssh_timeout)
         if rc != 0:
             raise PicoCuError("scp to Windows relay failed (rc={})".format(rc))
 
@@ -658,6 +727,23 @@ def _cleanup_homewin_temp_file(remote_rel_name: str) -> None:
         pass
 
 
+def _ps_adb_missing_snippet(adb_args: str) -> str:
+    """Ask adb once more on failure, because an unauthorized headset needs a different fix."""
+    return (
+        "    $__prevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n"
+        "    $__adbErr = (& $adb {} 2>&1 | Out-String)\n"
+        "    $ErrorActionPreference = $__prevEap\n"
+        "    Write-Output '===PICOCU_START==='\n"
+        "    if ($__adbErr -match 'unauthorized') {{\n"
+        "        Write-Output '===ADB_STATUS===UNAUTHORIZED===ADB_STATUS_END==='\n"
+        "        exit {}\n"
+        "    }}\n"
+        "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
+        "    exit {}\n"
+        "}}"
+    ).format(adb_args, EXIT_ADB_UNAUTHORIZED, EXIT_ADB_NO_DEVICE)
+
+
 def _ps_resolve_serial_snippet(target: str, explicit_serial: str | None) -> str:
     if explicit_serial:
         safe = explicit_serial.replace("'", "''")
@@ -668,11 +754,7 @@ def _ps_resolve_serial_snippet(target: str, explicit_serial: str | None) -> str:
             "$__adbRc = $LASTEXITCODE\n"
             "$ErrorActionPreference = $__prevEap\n"
             "if ($__adbRc -ne 0 -or ($state + '').Trim() -ne 'device') {{\n"
-            "    Write-Output '===PICOCU_START==='\n"
-            "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
-            "    exit {}\n"
-            "}}"
-        ).format(safe, EXIT_ADB_NO_DEVICE)
+        ).format(safe) + _ps_adb_missing_snippet("-s $serial get-state")
     # Refuse ambiguous selection. Operators can always name the device with --serial.
     selector = "-e " if target == "emulator" else ""
     return (
@@ -681,11 +763,7 @@ def _ps_resolve_serial_snippet(target: str, explicit_serial: str | None) -> str:
         "$__adbRc = $LASTEXITCODE\n"
         "$ErrorActionPreference = $__prevEap\n"
         "if ($__adbRc -ne 0 -or -not $serial -or $serial -eq 'unknown') {{\n"
-        "    Write-Output '===PICOCU_START==='\n"
-        "    Write-Output '===ADB_STATUS===NO_DEVICE===ADB_STATUS_END==='\n"
-        "    exit {}\n"
-        "}}"
-    ).format(selector, EXIT_ADB_NO_DEVICE)
+    ).format(selector) + _ps_adb_missing_snippet(selector + "get-state")
 
 
 def _extract_marker(text: str, start: str, end: str) -> str:
@@ -1328,10 +1406,15 @@ try {{
             return self._http_adb(
                 method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
             )
-        except AdbUnavailableError:
-            return self._http_lan(
-                method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
-            )
+        except AdbUnavailableError as adb_error:
+            try:
+                return self._http_lan(
+                    method, path, query=query, json_body=json_body, timeout=timeout, require_auth=require_auth
+                )
+            except PicoCuError as lan_error:
+                if lan_error.diagnosis is None:
+                    lan_error.diagnosis = adb_error.diagnosis
+                raise
 
     def _upload_file_local(
         self,
@@ -1650,10 +1733,26 @@ def cmd_windows(t: Transport, _args: argparse.Namespace) -> int:
     return 0 if status == 200 else 1
 
 
+def _require_window_support(t: Transport, window_id: int | None = None) -> None:
+    status, _, body = t.http("GET", "/v1/windows")
+    try:
+        data = json.loads(body) if status == 200 else None
+    except ValueError:
+        data = None
+    error = window_metadata_error(data) if window_id is None else window_gesture_error(data, window_id)
+    if error:
+        exc = PicoCuError(error[1])
+        exc.diagnosis = {"errorCode": error[0]}
+        raise exc
+
+
 def cmd_tree(t: Transport, args: argparse.Namespace) -> int:
+    if args.role:
+        _require_window_support(t)
     fmt = "json" if args.json else "compact"
     query: dict[str, Any] = {
         "windowId": args.window,
+        "role": args.role,
         "pkg": args.pkg,
         "all": "true" if args.all else None,
         "maxDepth": args.max_depth,
@@ -2080,7 +2179,7 @@ try {{
         if args.mode == "pico-xr":
             return _xr_error("PICO_XR_REQUEST_FAILED")
         raise AdbUnavailableError("pico-xr screenshot via ADB timed out") from None
-    except AdbUnavailableError:
+    except (AdbUnavailableError, TunnelError):
         raise
     except PicoCuError:
         return _xr_error("PICO_XR_REQUEST_FAILED")
@@ -2379,6 +2478,11 @@ def cmd_shot(t: Transport, args: argparse.Namespace) -> int:
         "transport": t.last_used_transport,
         "mode": headers.get("x-picocu-mode"),
         "windowId": headers.get("x-picocu-windowid"),
+        "windowRole": headers.get("x-picocu-window-role"),
+        "windowType": headers.get("x-picocu-window-type"),
+        "windowBounds": headers.get("x-picocu-window-bounds"),
+        "windowFocused": headers.get("x-picocu-window-focused"),
+        "coordinateSpace": headers.get("x-picocu-coordinate-space"),
         "displayId": headers.get("x-picocu-displayid"),
         "width": headers.get("x-picocu-width"),
         "height": headers.get("x-picocu-height"),
@@ -2453,6 +2557,9 @@ def cmd_run_steps(t: Transport, args: argparse.Namespace) -> int:
             sc["action"] = sc["op"].strip()
         normalized_steps.append(sc)
     payload["steps"] = normalized_steps
+    # A window may only open mid-batch, so check device support here and leave the live check to the device.
+    if has_window_bound_gesture(normalized_steps):
+        _require_window_support(t)
 
     default_timeout = max(90, len(normalized_steps) * 10 + 30)
     raw_timeout = getattr(args, "timeout", None)
@@ -2715,6 +2822,15 @@ def cmd_action(t: Transport, payload: dict[str, Any]) -> int:
     status, _, body = t.http("POST", "/v1/action", json_body=payload)
     _print_json_or_raw(body)
     return 0 if status == 200 else 1
+
+
+def cmd_gesture(t: Transport, args: argparse.Namespace, payload: dict[str, Any]) -> int:
+    if args.display is not None:
+        payload["displayId"] = args.display
+    if args.window is not None:
+        _require_window_support(t, args.window)
+        payload["windowId"] = args.window
+    return cmd_action(t, payload)
 
 
 def cmd_wait(t: Transport, args: argparse.Namespace) -> int:
@@ -3177,6 +3293,8 @@ def cmd_doctor(t: Transport, _args: argparse.Namespace) -> int:
         except Exception as e:
             adb_info["bridgeHttpStatus"] = 0
             adb_info["error"] = str(e)
+            if getattr(e, "diagnosis", None):
+                adb_info["diagnosis"] = e.diagnosis
     report["adb"] = adb_info
 
     # Keep top-level legacy fields for backward compatibility when ADB succeeded
@@ -3271,6 +3389,14 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--lan-host", help="Optional explicit LAN host IP (normally auto-discovered)")
     p.add_argument("--lan-port", type=int, default=LAN_DEVICE_PORT, help="LAN HTTP port (default: 18768)")
     p.add_argument("--token-file", help="Path to LAN Bearer token file")
+    p.add_argument(
+        "--ssh-timeout",
+        type=_ssh_timeout_arg,
+        metavar="SECONDS",
+        help="SSH handshake limit for relay targets, {}-{} (overrides PICOCU_SSH_TIMEOUT, default: {})".format(
+            SSH_TIMEOUT_MIN, SSH_TIMEOUT_MAX, SSH_TIMEOUT_DEFAULT
+        ),
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", aliases=["health"], help="Check PicoCU bridge health and capabilities")
@@ -3337,6 +3463,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_tree = sub.add_parser("tree", help="Dump UI accessibility tree with @ref handles")
     p_tree.add_argument("--window", type=int)
+    p_tree.add_argument("--role", choices=WINDOW_ROLES, help="Only windows with this role")
     p_tree.add_argument("--pkg")
     p_tree.add_argument("--all", action="store_true", help="Include all interactive windows")
     p_tree.add_argument("--json", action="store_true", help="Raw JSON instead of compact text")
@@ -3421,6 +3548,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_pinch.add_argument("r2", type=float)
     p_pinch.add_argument("--duration", type=int, default=350)
 
+    for p_gesture in (p_tap, p_dtap, p_lp, p_sw, p_pinch):
+        p_gesture.add_argument("--window", type=int, help="Refuse unless the gesture stays inside this window's screen bounds")
+        p_gesture.add_argument("--display", type=int, help="Target display ID (default: 0)")
+
     p_click = sub.add_parser("click", help="Click UI node by @ref or selector")
     _add_selector_args(p_click)
     p_click.add_argument("--long", action="store_true")
@@ -3491,6 +3622,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    global _ssh_timeout_override
+    _ssh_timeout_override = args.ssh_timeout
     if args.cmd == "shot" and not args.output and not (args.target == "local" and args.mode == "pico-xr"):
         parser.error("shot requires -o/--output")
     t = Transport(
@@ -3522,14 +3655,15 @@ def main(argv: list[str] | None = None) -> int:
                 return cmd_clipboard_set(t, args)
             raise PicoCuError("Unknown clipboard subcommand: {}".format(args.clipboard_cmd))
         if args.cmd == "tap":
-            return cmd_action(t, {"type": "tap", "x": args.x, "y": args.y, "durationMs": args.duration})
+            return cmd_gesture(t, args, {"type": "tap", "x": args.x, "y": args.y, "durationMs": args.duration})
         if args.cmd == "double-tap":
-            return cmd_action(t, {"type": "double_tap", "x": args.x, "y": args.y})
+            return cmd_gesture(t, args, {"type": "double_tap", "x": args.x, "y": args.y})
         if args.cmd == "long-press":
-            return cmd_action(t, {"type": "long_press", "x": args.x, "y": args.y, "durationMs": args.duration})
+            return cmd_gesture(t, args, {"type": "long_press", "x": args.x, "y": args.y, "durationMs": args.duration})
         if args.cmd == "swipe":
-            return cmd_action(
+            return cmd_gesture(
                 t,
+                args,
                 {
                     "type": "swipe",
                     "x1": args.x1,
@@ -3540,8 +3674,9 @@ def main(argv: list[str] | None = None) -> int:
                 },
             )
         if args.cmd == "pinch":
-            return cmd_action(
+            return cmd_gesture(
                 t,
+                args,
                 {
                     "type": "pinch",
                     "cx": args.cx,
@@ -3633,7 +3768,7 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_doctor(t, args)
         raise PicoCuError("Unknown command: {}".format(args.cmd))
     except PicoCuError as e:
-        print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False), file=sys.stderr)
+        print(json.dumps({**(e.diagnosis or {}), "ok": False, "error": str(e)}, ensure_ascii=False), file=sys.stderr)
         return 2
 
 

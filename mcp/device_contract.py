@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import math
+import re
 import struct
 import urllib.error
 from typing import Any
@@ -21,6 +22,133 @@ BRIDGE_HEALTH_HINT = (
     "请在头显核对 PicoCU 版本和无障碍服务，必要时重新开启服务，"
     "再运行 pico-cu --target local --serial <serial> health 检查设备端 HTTP 桥接。"
 )
+
+
+SSH_TIMEOUT_DEFAULT = 30
+SSH_TIMEOUT_MIN = 5
+SSH_TIMEOUT_MAX = 120
+# Printed by the relay script before any other work. Its absence means the handshake never finished.
+RELAY_READY_MARKER = "===PICOCU_STAGE===RELAY_READY==="
+TUNNEL_STAGES = {
+    "jump_host_timeout": (
+        "SSH 握手在时限内未完成，设备状态未知。",
+        "跳板认证较慢时，请用 --ssh-timeout 或 PICOCU_SSH_TIMEOUT 增大握手时限（5 到 120 秒）后重试。",
+    ),
+    "relay_host_unreachable": (
+        "无法通过 SSH 登录中继主机，设备状态未知。",
+        "请确认中继主机已开机联网，并核对 SSH 配置、主机指纹和登录密钥。",
+    ),
+    "forward_bind_failed": (
+        "已连上中继主机，但端口转发建立失败。",
+        "请在中继主机运行 adb forward --list，检查端口占用后重试。",
+    ),
+    "adb_target_offline": (
+        "已连上中继主机，但 ADB 没有可用的目标设备。",
+        "请在中继主机运行 adb devices，必要时重新连接无线 ADB。连接多台设备时用 --serial 指定。",
+    ),
+    "adb_unauthorized": (
+        "已连上中继主机，但设备尚未授权 ADB 调试。",
+        "请在头显中允许该中继主机的 ADB 调试请求后重试。",
+    ),
+}
+TUNNEL_REASONS = (
+    "handshake_timeout", "auth_failed", "host_key_rejected", "name_resolution_failed",
+    "connection_refused", "network_unreachable", "connection_closed", "ssh_failed",
+)
+
+
+def parse_ssh_timeout(raw: Any) -> int:
+    """Whole seconds allowed for the SSH handshake, separate from the remote command's own budget."""
+    text = str(raw).strip()
+    if not re.fullmatch(r"[0-9]{1,4}", text) or not SSH_TIMEOUT_MIN <= int(text) <= SSH_TIMEOUT_MAX:
+        raise ValueError(
+            f"SSH timeout must be a whole number of seconds from {SSH_TIMEOUT_MIN} to {SSH_TIMEOUT_MAX}"
+        )
+    return int(text)
+
+
+def classify_ssh_failure(stderr: str) -> tuple[str, str]:
+    """Map OpenSSH output to a fixed (stage, reason). The text names hosts and users, so never return it."""
+    text = stderr.lower()
+
+    def has(*needles: str) -> bool:
+        return any(needle in text for needle in needles)
+
+    if has("address already in use", "cannot listen to port", "port forwarding failed",
+           "could not request local forwarding"):
+        return "forward_bind_failed", "ssh_failed"
+    # The jump host answered and refused or failed to open the second hop.
+    if has("stdio forwarding failed", "open failed: connect failed"):
+        return "relay_host_unreachable", "network_unreachable"
+    if has("host key verification failed", "remote host identification has changed"):
+        return "relay_host_unreachable", "host_key_rejected"
+    if has("permission denied", "too many authentication failures"):
+        return "relay_host_unreachable", "auth_failed"
+    if has("could not resolve hostname"):
+        return "relay_host_unreachable", "name_resolution_failed"
+    if has("timed out", "timeout"):
+        return "jump_host_timeout", "handshake_timeout"
+    if has("connection refused"):
+        return "relay_host_unreachable", "connection_refused"
+    if has("no route to host", "network is unreachable"):
+        return "relay_host_unreachable", "network_unreachable"
+    if has("connection closed", "connection reset", "kex_exchange_identification"):
+        return "relay_host_unreachable", "connection_closed"
+    return "relay_host_unreachable", "ssh_failed"
+
+
+def tunnel_error(stage: str, reason: str | None = None, ssh_timeout: int | None = None) -> dict[str, Any]:
+    message, hint = TUNNEL_STAGES[stage]
+    result: dict[str, Any] = {
+        "ok": False, "errorCode": stage.upper(), "stage": stage, "error": message, "hint": hint,
+    }
+    if reason in TUNNEL_REASONS:
+        result["reason"] = reason
+    if ssh_timeout is not None:
+        result["sshTimeoutSeconds"] = ssh_timeout
+    return result
+
+
+WINDOW_ROLES = ("main", "subwindow", "popup", "input_method", "system", "overlay", "unknown")
+
+
+def window_metadata_error(response: Any) -> tuple[str, str] | None:
+    """Bridges before 0.6.5 silently ignore role filters and window-bound gestures, so detect them first."""
+    windows = response.get("windows") if isinstance(response, dict) else None
+    if not isinstance(windows, list):
+        return "WINDOW_METADATA_UNAVAILABLE", "The bridge did not return a window list"
+    if not windows:
+        return "WINDOW_METADATA_UNAVAILABLE", "The device reported no windows. Run pico-cu status"
+    if any(not isinstance(w, dict) or "role" not in w or "coordinateSpace" not in w for w in windows):
+        return "WINDOW_METADATA_UNAVAILABLE", "Window roles and window-bound gestures require PicoCU 0.6.5 on the device"
+    return None
+
+
+def has_window_bound_gesture(steps: list[dict[str, Any]]) -> bool:
+    """True when a batch binds coordinates to a window, which older devices would drop or misread."""
+    for step in steps:
+        query = step.get("query")
+        bound = step.get("windowId") is not None or (isinstance(query, dict) and query.get("windowId") is not None)
+        if bound and (step.get("x") is not None or step.get("x1") is not None):
+            return True
+    return False
+
+
+def window_gesture_error(response: Any, window_id: int) -> tuple[str, str] | None:
+    """Preflight only. The device repeats this check and also validates display and points."""
+    error = window_metadata_error(response)
+    if error:
+        return error
+    window = next((w for w in response["windows"] if w.get("id") == window_id), None)
+    if window is None:
+        return "WINDOW_NOT_FOUND", f"Window {window_id} is not present"
+    if window["coordinateSpace"] != "screen":
+        return (
+            "WINDOW_COORDINATES_NOT_SCREEN",
+            f"Window {window_id} does not have confirmed screen coordinates. "
+            "Click by selector with windowId instead of x/y",
+        )
+    return None
 
 
 def bridge_connection_code(error: BaseException) -> str | None:

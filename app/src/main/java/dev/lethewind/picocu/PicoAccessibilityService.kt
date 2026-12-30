@@ -1065,6 +1065,7 @@ class PicoAccessibilityService : AccessibilityService() {
         val maxNodes: Int = 800,
         val visibleOnly: Boolean = true,
         val interactiveOnly: Boolean = false,
+        val role: String? = null,
     )
 
     /**
@@ -1083,6 +1084,7 @@ class PicoAccessibilityService : AccessibilityService() {
             visibleOnly = params.visibleOnly,
             interactiveOnly = params.interactiveOnly,
             windowVerdicts = verdicts,
+            role = params.role,
         )
         val outcome = treeDiffEngine.process(
             sanitizedTree = TreeSanitizer.sanitizeTree(captured.response, verdicts),
@@ -2058,8 +2060,31 @@ class PicoAccessibilityService : AccessibilityService() {
                 }
             }
             req.method == "GET" && req.path == "/v1/tree" -> {
+                // An ignored filter would silently dump the active window instead of the requested one.
+                val windowId = req.query["windowId"]?.let {
+                    it.toIntOrNull() ?: return HttpResponse.json(
+                        400,
+                        json.encodeToString(
+                            ErrorResponse(error = "windowId must be an integer", code = 400, errorCode = "INVALID_WINDOW_ID"),
+                        ),
+                    )
+                }
+                val role = req.query["role"]
+                if (role != null && role !in WindowClassifier.ROLES) {
+                    return HttpResponse.json(
+                        400,
+                        json.encodeToString(
+                            ErrorResponse(
+                                error = "role must be one of ${WindowClassifier.ROLES.joinToString(", ")}",
+                                code = 400,
+                                errorCode = "INVALID_WINDOW_ROLE",
+                            ),
+                        ),
+                    )
+                }
                 val params = TreeParams(
-                    windowId = req.query["windowId"]?.toIntOrNull(),
+                    windowId = windowId,
+                    role = role,
                     pkg = req.query["pkg"]?.takeIf { it.isNotBlank() },
                     all = req.query["all"] == "true" || req.query["all"] == "1",
                     maxDepth = (req.query["maxDepth"]?.toIntOrNull() ?: 30).coerceIn(1, 80),
@@ -2232,6 +2257,13 @@ class PicoAccessibilityService : AccessibilityService() {
                                 put("X-PicoCU-DurationMs", p.durationMs.toString())
                                 put("X-PicoCU-DisplayId", p.displayId.toString())
                                 p.windowId?.let { put("X-PicoCU-WindowId", it.toString()) }
+                                p.windowId?.let { id -> treeExtractor.getWindows(this@PicoAccessibilityService).firstOrNull { it.id == id } }?.let { w ->
+                                    put("X-PicoCU-Window-Role", w.role)
+                                    put("X-PicoCU-Window-Type", w.typeName)
+                                    put("X-PicoCU-Window-Bounds", w.bounds.run { "$left,$top,$right,$bottom" })
+                                    put("X-PicoCU-Window-Focused", w.focused.toString())
+                                    put("X-PicoCU-Coordinate-Space", w.coordinateSpace)
+                                }
                                 p.fallbackNote?.let { put("X-PicoCU-Fallback", it) }
                                 p.zoomBounds?.let { put("X-PicoCU-Zoom-Bounds", it.headerValue) }
                                 p.diffMode?.let { put("X-PicoCU-Diff-Mode", it) }

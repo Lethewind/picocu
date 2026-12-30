@@ -69,16 +69,20 @@ object StepBatchCompiler {
         }
         val action = (if (rawAction.isNotEmpty()) rawAction else rawOp).lowercase()
         val query = targetOf(step)
+        // With coordinates, a lone windowId binds the gesture to that window instead of selecting its root node.
+        val windowOnly = query?.windowId != null && query == NodeQuery(windowId = query.windowId)
         return when (action) {
             "click" -> CompiledStep.Act(
                 action,
                 when {
-                    query != null -> ActionRequest(
+                    query != null && !(windowOnly && step.x != null && step.y != null) -> ActionRequest(
                         type = "click_node", query = query, displayId = step.displayId, fallbackTap = step.fallbackTap,
                     )
                     step.x != null && step.y != null -> {
                         requireFinite(step.x, step.y)
-                        ActionRequest(type = "tap", x = step.x, y = step.y, displayId = step.displayId)
+                        ActionRequest(
+                            type = "tap", x = step.x, y = step.y, displayId = step.displayId, windowId = query?.windowId,
+                        )
                     }
                     else -> invalid("click needs a target (query / ref / viewId) or x and y")
                 },
@@ -113,7 +117,7 @@ object StepBatchCompiler {
                     action,
                     ActionRequest(
                         type = "swipe", x1 = x1, y1 = y1, x2 = x2, y2 = y2,
-                        durationMs = step.durationMs, displayId = step.displayId,
+                        durationMs = step.durationMs, displayId = step.displayId, windowId = query?.windowId,
                     ),
                 )
             }

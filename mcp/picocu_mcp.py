@@ -42,6 +42,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default HTTP timeout in seconds (overrides PICOCU_TIMEOUT)",
     )
     parser.add_argument(
+        "--ssh-timeout",
+        type=int,
+        help="SSH handshake limit in seconds for --bridge-cmd, 5-120 (overrides PICOCU_SSH_TIMEOUT, default: 30)",
+    )
+    parser.add_argument(
         "--allow-install",
         action="store_true",
         default=None,
@@ -87,6 +92,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             token_file=args.token_file,
             bridge_cmd=args.bridge_cmd,
             timeout=args.timeout,
+            ssh_timeout=args.ssh_timeout,
             insecure_tls=args.insecure_tls,
             allow_install=True if args.allow_install else None,
             apk_dir=args.apk_dir,

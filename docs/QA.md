@@ -1,4 +1,4 @@
-# PicoCU v0.6.4 Spatial QA Suite (`pico-qa`)
+# PicoCU v0.6.5 Spatial QA Suite (`pico-qa`)
 
 面向 PICO OS / Android XR 的零依赖空间 UI 自动巡检、语义录制回放与离线视觉报告套件。
 
@@ -212,7 +212,7 @@
 - `text`: 节点 `text` 精确匹配
 - `contains`: 节点 `text` 不区分大小写子串匹配
 - `ref`: 快照节点句柄（如 `@12`，端侧 v0.3.0 要求搭配 `snapshotId` 防止误操作过期节点）
-- `pkg` / `windowId`: 限定目标应用包名或窗口 ID；相对坐标模式下若指定的 `pkg`/`windowId` 未找到目标窗口，直接失败而绝不回退到其他活动窗口
+- `pkg` / `windowId`: 限定目标应用包名或窗口 ID；相对坐标模式下若指定的 `pkg`/`windowId` 未找到目标窗口，直接失败而绝不回退到其他活动窗口。窗口的 `coordinateSpace` 不是 `screen` 时，相对坐标步骤同样失败，请改用带 `windowId` 的选择器
 - `rel_x`, `rel_y`: `0.0 ~ 1.0` 相对所属窗口宽高的归一化比例坐标。回放时实时拉取 `/v1/windows` 动态换算为当前分辨率像素坐标，天然适配跨尺寸窗口回放
 
 ### 支持的 `action` 列表

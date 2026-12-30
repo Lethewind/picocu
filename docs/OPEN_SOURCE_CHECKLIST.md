@@ -2,11 +2,11 @@
 
 目标仓库：`Lethewind/picocu`。本文用于从私有开发仓库整理出可公开的首个版本。技术门禁引用 [ARCHITECTURE.md](ARCHITECTURE.md)、[COPILOT_DESIGN.md](COPILOT_DESIGN.md) 和 [SECURITY.md](SECURITY.md)。
 
-## 1. v0.6.4 离线预检范围
+## 1. v0.6.5 离线预检范围
 
 当前交付为本地调试预览。表中列出原始问题和本版检查入口。下方复选框供每次正式发布时逐项签核，历史规划按实际实现复核。
 
-| 编号 | 核对事项 | v0.6.4 证据与后续条件 |
+| 编号 | 核对事项 | v0.6.5 证据与后续条件 |
 |---|---|---|
 | OS-01 | 许可证 | [MIT](../LICENSE)，权属与素材授权由发布者确认 |
 | OS-02 | 私人路径 | [CLI](CLI.md) 按系统目录或环境覆盖解析配置 |
@@ -248,7 +248,7 @@ python3 -m unittest discover -s tests -v
 - [ ] 发布 APK 不可调试，不含测试入口、源码路径和 DebugBridge 实现。
 - [ ] 生成 SBOM、SHA-256 校验文件和构建来源证明。
 
-v0.6.4 的摘要基线见 [dependencies.sha256](../gradle/dependencies.sha256)。构建后通过 `--gradle-cache` 逐项校验实际缓存 JAR，包括插件、运行时与测试依赖。原生 Gradle 全量元数据校验、独立来源验证、Release 密钥和构建证明仍须在发布环境复核。
+v0.6.5 的摘要基线见 [dependencies.sha256](../gradle/dependencies.sha256)。构建后通过 `--gradle-cache` 逐项校验实际缓存 JAR，包括插件、运行时与测试依赖。原生 Gradle 全量元数据校验、独立来源验证、Release 密钥和构建证明仍须在发布环境复核。
 
 ## 8. 发版门禁
 

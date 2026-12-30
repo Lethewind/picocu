@@ -423,8 +423,8 @@ class V05IntegrationTest {
     @Test
     fun releaseVersionPreviewHistoryCountAndStaleSnapshotProtectionHold() = runBlocking {
         // Compiled build constants (real BuildConfig values, not source string grep)
-        assertEquals("0.6.4", BuildConfig.VERSION_NAME)
-        assertEquals(12, BuildConfig.VERSION_CODE)
+        assertEquals("0.6.5", BuildConfig.VERSION_NAME)
+        assertEquals(13, BuildConfig.VERSION_CODE)
 
         // New version string passes redaction untouched, while private IPs & tokens stay redacted
         val versionLabel = "v${BuildConfig.VERSION_NAME} · API 35"

@@ -1,4 +1,4 @@
-# PicoCU v0.6.4
+# PicoCU v0.6.5
 
 [简体中文](README.zh-CN.md)
 
@@ -12,7 +12,7 @@ The diagram below shows the local test setup. A recorded demo awaits headset tes
 
 ## Status
 
-Debug preview, versionCode 12. Targets PICO OS 6.4 and Android API 32+ including emulators. This version has host and JVM regression coverage. Headset, emulator and other XR device validation are pending.
+Debug preview, versionCode 13. Targets PICO OS 6.4 and Android API 32+ including emulators. This version has host and JVM regression coverage. Headset, emulator and other XR device validation are pending.
 
 ## Quick start
 

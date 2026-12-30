@@ -225,6 +225,20 @@ class RefDriftAndFallbackTest {
     }
 
     @Test
+    fun windowBoundGesturesAreCheckedAgainstTheLiveWindow() = runBlocking {
+        val service = FakeService(FakeNode("root"))
+        val executor = ActionExecutor(
+            treeExtractor = UiTreeExtractor(), tapGuard = { _, _, _ -> null }, reboundTargetGuard = { _, _, _ -> null },
+        )
+        suspend fun code(req: ActionRequest) = executor.execute(service, req).errorCode
+        assertEquals("WINDOW_NOT_FOUND", code(ActionRequest("tap", x = 10f, y = 10f, windowId = 9)))
+        assertEquals("POINT_OUTSIDE_WINDOW", code(ActionRequest("tap", x = 100f, y = 10f, windowId = 5)))
+        assertEquals("WINDOW_DISPLAY_MISMATCH", code(ActionRequest("tap", x = 10f, y = 10f, displayId = 2, windowId = 5)))
+        assertEquals("POINT_OUTSIDE_WINDOW", code(ActionRequest("swipe", x1 = 5f, y1 = 5f, x2 = 5f, y2 = 500f, windowId = 5)))
+        assertEquals("POINT_OUTSIDE_WINDOW", code(ActionRequest("pinch", cx = 50f, cy = 50f, windowId = 5)))
+    }
+
+    @Test
     fun axProofRequiresRealStateChange() {
         assertTrue(AxProof.forSetText("你好", "你好", isSensitive = false, isShowingHint = false).verified)
         assertFalse(AxProof.forSetText("你好", "你好", isSensitive = true, isShowingHint = false).verified)

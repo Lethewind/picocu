@@ -1,4 +1,4 @@
-# PicoCU v0.6.4 third-party notices
+# PicoCU v0.6.5 third-party notices
 
 PicoCU's own code uses [MIT](LICENSE). The Android runtime libraries retain their
 upstream licenses. The app bundles the [Apache License 2.0](app/src/main/assets/licenses/Apache-2.0.txt)

@@ -35,16 +35,16 @@ PII-03	tests/test_mcp.py	127.0.0.1 192.0.2.2 198.51.100.10	Local listeners, netw
 PII-03	tests/test_qa.py	127.0.0.1 192.0.2.10 198.51.100.10	Local listeners, network boundaries and documentation addresses	Codex
 PII-03	tests/test_v05_features.py	127.0.0.1	Local listeners, network boundaries and documentation addresses	Codex
 SEC-05	app-debug.apk!/classes.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
-SEC-05	PicoCU-v0.6.4-debug.apk!/classes.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-0.6.5-debug.apk!/classes.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
 PII-05	app-debug.apk!/classes.dex	kotlin.coroutines.jvm.internal kotlin.jvm.internal kotlin.reflect.jvm.internal kotlinx.coroutines.debug.internal kotlinx.coroutines.flow.internal kotlinx.coroutines.internal kotlinx.coroutines.test.internal kotlinx.serialization.internal kotlinx.serialization.json.internal	Kotlin package names in the DEX string table	Codex
-PII-05	PicoCU-v0.6.4-debug.apk!/classes.dex	kotlin.coroutines.jvm.internal kotlin.jvm.internal kotlin.reflect.jvm.internal kotlinx.coroutines.debug.internal kotlinx.coroutines.flow.internal kotlinx.coroutines.internal kotlinx.coroutines.test.internal kotlinx.serialization.internal kotlinx.serialization.json.internal	Kotlin package names in the DEX string table	Codex
+PII-05	PicoCU-0.6.5-debug.apk!/classes.dex	kotlin.coroutines.jvm.internal kotlin.jvm.internal kotlin.reflect.jvm.internal kotlinx.coroutines.debug.internal kotlinx.coroutines.flow.internal kotlinx.coroutines.internal kotlinx.coroutines.test.internal kotlinx.serialization.internal kotlinx.serialization.json.internal	Kotlin package names in the DEX string table	Codex
 SEC-05	app-debug.apk!/classes3.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
-SEC-05	PicoCU-v0.6.4-debug.apk!/classes3.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-0.6.5-debug.apk!/classes3.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
 PII-03	app-debug.apk!/classes3.dex	0.0.0.0 127.0.0.1	Android loopback and wildcard listeners	Codex
-PII-03	PicoCU-v0.6.4-debug.apk!/classes3.dex	0.0.0.0 127.0.0.1	Android loopback and wildcard listeners	Codex
+PII-03	PicoCU-0.6.5-debug.apk!/classes3.dex	0.0.0.0 127.0.0.1	Android loopback and wildcard listeners	Codex
 SEC-05	app-debug.apk!/classes4.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
-SEC-05	PicoCU-v0.6.4-debug.apk!/classes4.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-0.6.5-debug.apk!/classes4.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
 SEC-05	app-debug.apk!/classes5.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
-SEC-05	PicoCU-v0.6.4-debug.apk!/classes5.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
+SEC-05	PicoCU-0.6.5-debug.apk!/classes5.dex	f3a348d7d571cfc3f89005b557595f12bc85b7451dde524d9d228b1d59adcb6b	D8 SynthesizedClassV2 versionHash, verified with dexdump	Codex
 PII-05	app-debug.apk!/META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory	kotlinx.coroutines.internal	Kotlin coroutine service provider file	Codex
-PII-05	PicoCU-v0.6.4-debug.apk!/META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory	kotlinx.coroutines.internal	Kotlin coroutine service provider file	Codex
+PII-05	PicoCU-0.6.5-debug.apk!/META-INF/services/kotlinx.coroutines.internal.MainDispatcherFactory	kotlinx.coroutines.internal	Kotlin coroutine service provider file	Codex

@@ -32,7 +32,7 @@ from qa.auditor import (
 )
 from qa.client import PicoClient, PicoQAError, load_token, sanitize_url
 from qa.recorder import FlowRecorder, normalize_events_to_steps
-from qa.replayer import FlowReplayer, slugify_scene, validate_flow
+from qa.replayer import FlowReplayer, _bind_window, _resolve_relative_xy, slugify_scene, validate_flow
 from qa.reporter import compare_with_baseline, generate_html_report, parse_image_info
 
 
@@ -1814,6 +1814,25 @@ class MockHttpEndToEndTest(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc_diff, 1)
+
+
+class WindowCoordinateTest(unittest.TestCase):
+    def test_relative_coordinates_require_screen_space_and_bind_the_window(self) -> None:
+        win = {"id": 7, "displayId": 2, "coordinateSpace": "screen",
+               "bounds": {"left": 10, "top": 20, "right": 110, "bottom": 220}}
+        self.assertEqual((109, 219), _resolve_relative_xy(win, 1.0, 1.0)[:2])
+        payload: Dict[str, Any] = {"type": "tap"}
+        _bind_window(payload, win)
+        self.assertEqual({"type": "tap", "windowId": 7, "displayId": 2}, payload)
+        for space in ("window_local", "unknown"):
+            with self.assertRaisesRegex(PicoQAError, space):
+                _resolve_relative_xy({**win, "coordinateSpace": space}, 0.5, 0.5)
+        # Older devices report no coordinate space and keep their previous behavior.
+        old = {k: v for k, v in win.items() if k != "coordinateSpace"}
+        self.assertEqual((110, 220), _resolve_relative_xy(old, 1.0, 1.0)[:2])
+        payload = {"type": "tap"}
+        _bind_window(payload, old)
+        self.assertEqual({"type": "tap"}, payload)
 
 
 if __name__ == "__main__":

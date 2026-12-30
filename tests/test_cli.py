@@ -48,7 +48,7 @@ class PicoCuCliTest(unittest.TestCase):
         for command in ("status", "health"):
             for status in (200, 403):
                 with self.subTest(command=command, status=status), mock.patch.object(pico_cu.Transport, "http") as http:
-                    body = {"ok": status == 200, "version": "0.6.4", "versionCode": 12}
+                    body = {"ok": status == 200, "version": "0.6.5", "versionCode": 13}
                     http.return_value = status, {}, json.dumps(body).encode()
                     with redirect_stdout(io.StringIO()) as out:
                         result = pico_cu.main(["--target", "pico-lan", command])
@@ -89,6 +89,49 @@ class PicoCuCliTest(unittest.TestCase):
                 self.assertEqual(rc, pico_cu.main(["--target", "pico-lan", "status"]))
                 self.assertEqual(data, json.loads(out.getvalue()))
 
+    def test_window_role_filter_and_bound_gestures(self):
+        new = {"ok": True, "windows": [
+            {"id": 1, "role": "main", "coordinateSpace": "screen"},
+            {"id": 2, "role": "subwindow", "coordinateSpace": "window_local"},
+        ]}
+        old = {"ok": True, "windows": [{"id": 1}, {"id": 2}]}
+
+        def run(windows, *argv):
+            calls = []
+
+            def fake(_self, method, path, query=None, json_body=None, **_kw):
+                calls.append((path, query or json_body))
+                return 200, {}, json.dumps(windows if path == "/v1/windows" else {"ok": True}).encode()
+
+            with mock.patch.object(pico_cu.Transport, "http", autospec=True, side_effect=fake), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                rc = pico_cu.main(list(argv))
+            return rc, calls, json.loads(err.getvalue() or "{}").get("errorCode")
+
+        rc, calls, _ = run(new, "tap", "10", "20", "--window", "1", "--display", "3")
+        self.assertEqual(0, rc)
+        self.assertEqual((1, 3), (calls[-1][1]["windowId"], calls[-1][1]["displayId"]))
+        rc, calls, _ = run(new, "tree", "--json", "--role", "subwindow")
+        self.assertEqual((0, "subwindow"), (rc, calls[-1][1]["role"]))
+        for windows, window, code in (
+            (new, "2", "WINDOW_COORDINATES_NOT_SCREEN"),
+            (new, "9", "WINDOW_NOT_FOUND"),
+            (old, "1", "WINDOW_METADATA_UNAVAILABLE"),
+        ):
+            for gesture in (("tap", "1", "2"), ("swipe", "1", "2", "3", "4"), ("pinch", "50", "50", "10", "20")):
+                with self.subTest(code=code, gesture=gesture[0]):
+                    rc, calls, error = run(windows, *gesture, "--window", window)
+                    self.assertEqual((2, code), (rc, error))
+                    self.assertEqual(["/v1/windows"], [path for path, _ in calls])
+        # Gestures without --window keep their previous single request.
+        self.assertEqual(["/v1/action"], [path for path, _ in run(old, "tap", "1", "2")[1]])
+
+        with tempfile.TemporaryDirectory() as td:
+            steps = Path(td) / "steps.json"
+            steps.write_text(json.dumps([{"action": "swipe", "windowId": 1, "x1": 1, "y1": 1, "x2": 2, "y2": 2}]))
+            self.assertEqual("WINDOW_METADATA_UNAVAILABLE", run(old, "run-steps", "--file", str(steps))[2])
+            self.assertEqual("/v1/run_steps", run(new, "run-steps", "--file", str(steps))[1][-1][0])
+
     def test_doctor_keeps_transport_status_separate_from_window_health(self):
         data = b'{"ok":true,"serviceConnected":true,"windowCount":0}'
         with mock.patch.object(pico_cu.Transport, "adb_shell", return_value=""), \
@@ -117,10 +160,10 @@ class PicoCuCliTest(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out, self.assertRaises(SystemExit) as exit_status:
             pico_cu.build_parser().parse_args(["--version"])
         self.assertEqual(0, exit_status.exception.code)
-        self.assertEqual("pico-cu 0.6.4", out.getvalue().strip())
+        self.assertEqual("pico-cu 0.6.5", out.getvalue().strip())
         gradle = (CLI_PATH.parents[1] / "app" / "build.gradle").read_text(encoding="utf-8")
         self.assertIn(f'versionName "{pico_cu.CLI_VERSION}"', gradle)
-        self.assertIn("versionCode 12", gradle)
+        self.assertIn("versionCode 13", gradle)
 
     def test_extract_marker_and_headers(self):
         sample = (
@@ -221,7 +264,9 @@ class PicoCuCliTest(unittest.TestCase):
         with mock.patch.object(
             subprocess,
             "run",
-            side_effect=subprocess.TimeoutExpired(cmd=["ssh", "secret_" + secret_tok], timeout=5),
+            side_effect=subprocess.TimeoutExpired(
+                cmd=["ssh", "secret_" + secret_tok], timeout=5, output=pico_cu.RELAY_READY_MARKER.encode(),
+            ),
         ):
             with self.assertRaises(pico_cu.SubprocessTimeoutError) as ctx:
                 pico_cu._run_homewin_ps("secret " + secret_tok, timeout=5, secrets_to_redact=[secret_tok])
@@ -255,7 +300,8 @@ class PicoCuCliTest(unittest.TestCase):
 
         # Auto fallback when ADB GET times out
         with mock.patch.object(t, "_resolve_adb_token", return_value="a" * 64), \
-             mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd=["ssh"], timeout=5)), \
+             mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(
+                 cmd=["ssh"], timeout=5, output=pico_cu.RELAY_READY_MARKER.encode())), \
              mock.patch.object(t, "_http_lan", return_value=(200, {}, b'{"ok":true,"via":"lan-after-timeout"}')) as m_lan_to:
             st_to, _, body_to = t.http("GET", "/v1/health")
             self.assertEqual(st_to, 200)
@@ -649,12 +695,91 @@ class PicoCuCliTest(unittest.TestCase):
                     self.assertEqual(expected, proc.stdout.strip())
 
     @mock.patch.object(pico_cu, "DEFAULT_SSH_HOST", "relay.example.org")
+    def test_ssh_timeout_sources_bounds_and_budget(self):
+        done = subprocess.CompletedProcess(["ssh"], 0, stdout=b"===PICOCU_START===\n", stderr=b"")
+
+        def run_with(env, override=None):
+            with mock.patch.dict(os.environ, env), mock.patch.object(pico_cu, "_ssh_timeout_override", override), \
+                    mock.patch.object(subprocess, "run", return_value=done) as run:
+                pico_cu._run_homewin_ps("unused", timeout=40)
+            cmd = run.call_args.args[0]
+            connect = next(part for part in cmd if part.startswith("ConnectTimeout="))
+            return int(connect.split("=")[1]), run.call_args.kwargs["timeout"]
+
+        self.assertEqual((30, 70), run_with({"PICOCU_SSH_TIMEOUT": ""}))
+        self.assertEqual((45, 85), run_with({"PICOCU_SSH_TIMEOUT": "45"}))
+        self.assertEqual((60, 100), run_with({"PICOCU_SSH_TIMEOUT": "45"}, 60))
+        for bad in ("4", "121", "1.5", "nan", "-20", "private-value"):
+            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"PICOCU_SSH_TIMEOUT": bad}), \
+                    mock.patch.object(subprocess, "run") as run:
+                with self.assertRaisesRegex(pico_cu.PicoCuError, "PICOCU_SSH_TIMEOUT") as ctx:
+                    pico_cu._run_homewin_ps("unused")
+                self.assertNotIn("private-value", str(ctx.exception))
+                run.assert_not_called()
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                    pico_cu.build_parser().parse_args(["--ssh-timeout", bad, "status"])
+
+    @mock.patch.object(pico_cu, "DEFAULT_SSH_HOST", "relay.example.org")
+    def test_tunnel_failures_report_stage_without_addresses_or_lan_retry(self):
+        ready = pico_cu.RELAY_READY_MARKER.encode() + b"\n===PICOCU_START===\n"
+        adb = b"===ADB_STATUS===%s===ADB_STATUS_END===\n"
+        private = b"private-user" + b"@relay.example.org: "
+        cases = (
+            (255, b"", b"ssh: connect to host relay.example.org port 22: Connection timed out", "jump_host_timeout", "handshake_timeout"),
+            (255, b"", b"Connection timed out during banner exchange", "jump_host_timeout", "handshake_timeout"),
+            (255, b"", b"channel 0: open failed: connect failed: Connection timed out\nstdio forwarding failed", "relay_host_unreachable", "network_unreachable"),
+            (255, b"", private + b"Permission denied (publickey).", "relay_host_unreachable", "auth_failed"),
+            (255, b"", b"Host key verification failed.", "relay_host_unreachable", "host_key_rejected"),
+            (255, b"", b"bind: Address already in use", "forward_bind_failed", "ssh_failed"),
+            (11, ready + adb % b"FORWARD_FAILED", b"", "forward_bind_failed", None),
+            (10, ready + adb % b"NO_DEVICE", b"", "adb_target_offline", None),
+            (13, ready + adb % b"UNAUTHORIZED", b"", "adb_unauthorized", None),
+        )
+        for rc, stdout, stderr, stage, reason in cases:
+            proc = subprocess.CompletedProcess(["ssh"], rc, stdout=stdout, stderr=stderr)
+            with self.subTest(stage=stage, reason=reason), redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(pico_cu.Transport, "_resolve_adb_token", return_value=None), \
+                    mock.patch.object(subprocess, "run", return_value=proc):
+                self.assertEqual(2, pico_cu.main(["--target", "pico", "--transport", "adb", "--ssh-timeout", "20", "windows"]))
+                report = json.loads(err.getvalue())
+                self.assertEqual((stage, stage.upper(), reason), (report["stage"], report["errorCode"], report.get("reason")))
+                self.assertFalse(report["ok"])
+                self.assertTrue(report["hint"])
+                self.assertEqual(20 if reason else None, report.get("sshTimeoutSeconds"))
+                for secret in ("relay.example.org", "private-user", "port 22"):
+                    self.assertNotIn(secret, err.getvalue())
+
+        # LAN requests of relay targets use the same SSH hop, so a failed login must not start another one.
+        t = pico_cu.Transport("pico", transport="auto")
+        with mock.patch.object(t, "_resolve_adb_token", return_value=None), \
+                mock.patch.object(subprocess, "run", side_effect=subprocess.TimeoutExpired(["ssh"], 5)), \
+                mock.patch.object(t, "_http_lan") as lan, self.assertRaises(pico_cu.TunnelError) as ctx:
+            t.http("GET", "/v1/health")
+        lan.assert_not_called()
+        self.assertEqual("jump_host_timeout", ctx.exception.diagnosis["stage"])
+
+        # When ADB is offline and LAN fails too, keep the ADB diagnosis.
+        offline = pico_cu.AdbUnavailableError("offline")
+        offline.diagnosis = pico_cu.tunnel_error("adb_target_offline")
+        with mock.patch.object(t, "_http_adb", side_effect=offline), \
+                mock.patch.object(t, "_http_lan", side_effect=pico_cu.PicoCuError("lan failed")), \
+                self.assertRaisesRegex(pico_cu.PicoCuError, "lan failed") as ctx:
+            t.http("GET", "/v1/health")
+        self.assertEqual("adb_target_offline", ctx.exception.diagnosis["stage"])
+
+        for snippet in (pico_cu._ps_resolve_serial_snippet("pico", None), pico_cu._ps_resolve_serial_snippet("pico", "SERIAL")):
+            self.assertIn("UNAUTHORIZED", snippet)
+            self.assertEqual(snippet.count("{"), snippet.count("}"))
+            self.assertNotIn("{{", snippet)
+
+    @mock.patch.object(pico_cu, "DEFAULT_SSH_HOST", "relay.example.org")
     def test_pico_xr_timeouts_are_classified_from_safe_progress_markers(self):
         with tempfile.TemporaryDirectory() as td, mock.patch.object(pico_cu.Transport, "_resolve_adb_token", return_value=None):
             dest = Path(td) / "existing.jpg"
             dest.write_bytes(b"previous")
             for progress, expected in (
-                (b"", "PICO_XR_REQUEST_FAILED"),
+                (b"", "JUMP_HOST_TIMEOUT"),
+                (b"===PICOCU_STAGE===RELAY_READY===", "PICO_XR_REQUEST_FAILED"),
                 (b"===PICOCU_STAGE===XR_WAIT===", "PICO_XR_FILE_TIMEOUT"),
                 (b"===PICOCU_STAGE===XR_WAIT===\n===PICOCU_STAGE===XR_PULL===", "PICO_XR_PULL_FAILED"),
             ):

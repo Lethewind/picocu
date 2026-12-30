@@ -212,14 +212,13 @@ class UiTreeExtractor {
     fun getWindows(service: AccessibilityService): List<WindowSnapshot> {
         val rawWindows = WindowFactsCollector.collectAllRawWindows(service)
         if (rawWindows.isNotEmpty()) {
-            return rawWindows
+            return WindowClassifier.annotate(rawWindows.map { (dispId, w) -> toWindowSnapshot(w, dispId) })
                 .sortedWith(
-                    compareByDescending<Pair<Int, AccessibilityWindowInfo>> { it.second.isActive }
-                        .thenByDescending { it.second.isFocused }
-                        .thenByDescending { it.second.type == AccessibilityWindowInfo.TYPE_APPLICATION }
-                        .thenByDescending { it.second.layer }
+                    compareByDescending<WindowSnapshot> { it.active }
+                        .thenByDescending { it.focused }
+                        .thenByDescending { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+                        .thenByDescending { it.layer }
                 )
-                .map { (dispId, w) -> toWindowSnapshot(w, dispId) }
         }
         val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull() ?: return emptyList()
         val rect = Rect()
@@ -239,6 +238,8 @@ class UiTreeExtractor {
                 pictureInPicture = false,
                 hasRoot = true,
                 bounds = rect.toBoundsDto(),
+                role = WindowClassifier.ROLE_MAIN,
+                coordinateSpace = WindowClassifier.SPACE_SCREEN,
             )
         )
     }
@@ -274,6 +275,7 @@ class UiTreeExtractor {
         interactiveOnly: Boolean = false,
         windowVerdicts: Map<Int, GuardVerdict> = emptyMap(),
         commitToRefStore: Boolean = true,
+        role: String? = null,
     ): TreeSnapshotResponse {
         return dumpTreeWithRefs(
             service = service,
@@ -286,6 +288,7 @@ class UiTreeExtractor {
             interactiveOnly = interactiveOnly,
             windowVerdicts = windowVerdicts,
             commitToRefStore = commitToRefStore,
+            role = role,
         ).first
     }
 
@@ -303,6 +306,7 @@ class UiTreeExtractor {
         visibleOnly: Boolean,
         interactiveOnly: Boolean,
         windowVerdicts: Map<Int, GuardVerdict>,
+        role: String? = null,
     ): CapturedTree {
         val (resp, refs) = dumpTreeWithRefs(
             service = service,
@@ -316,6 +320,7 @@ class UiTreeExtractor {
             windowVerdicts = windowVerdicts,
             commitToRefStore = false,
             snapshotId = refStore.nextSnapshotId(),
+            role = role,
         )
         return CapturedTree(resp, refs)
     }
@@ -347,6 +352,7 @@ class UiTreeExtractor {
         windowVerdicts: Map<Int, GuardVerdict> = emptyMap(),
         commitToRefStore: Boolean = true,
         snapshotId: Long? = null,
+        role: String? = null,
     ): Pair<TreeSnapshotResponse, Map<String, RefEntry>> {
         val isCommittedOrPendingCommit = commitToRefStore || snapshotId != null
         val snapId = snapshotId ?: if (commitToRefStore) refStore.nextSnapshotId() else 0L
@@ -357,30 +363,15 @@ class UiTreeExtractor {
 
         val rawWindows = WindowFactsCollector.collectAllRawWindows(service)
         val selectedRaw: List<Pair<WindowSnapshot, AccessibilityNodeInfo?>> = if (rawWindows.isNotEmpty()) {
-            val mapped = rawWindows.map { (dispId, w) -> toWindowSnapshot(w, dispId) to runCatching { w.root }.getOrNull() }
+            val snaps = WindowClassifier.annotate(rawWindows.map { (dispId, w) -> toWindowSnapshot(w, dispId) })
+            val mapped = snaps.zip(rawWindows) { snap, raw -> snap to runCatching { raw.second.root }.getOrNull() }
                 .sortedWith(
                     compareByDescending<Pair<WindowSnapshot, AccessibilityNodeInfo?>> { it.first.active }
                         .thenByDescending { it.first.focused }
                         .thenByDescending { it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION }
                         .thenByDescending { it.first.layer }
                 )
-            when {
-                allWindows -> mapped.filter { it.second != null }
-                windowId != null -> mapped.filter { it.first.id == windowId }
-                !pkg.isNullOrBlank() -> mapped.filter { it.first.packageName == pkg }
-                else -> {
-                    val picked = mapped.firstOrNull {
-                        it.first.active && it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                            it.second != null && it.first.packageName != "com.picoxr.systemui"
-                    } ?: mapped.firstOrNull {
-                        it.first.focused && it.second != null
-                    } ?: mapped.firstOrNull {
-                        it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
-                            it.second != null && it.first.packageName != "com.picoxr.systemui"
-                    } ?: mapped.firstOrNull { it.second != null }
-                    listOfNotNull(picked)
-                }
-            }
+            pickWindows(mapped, windowId, pkg, allWindows, role)
         } else {
             val activeRoot = runCatching { service.rootInActiveWindow }.getOrNull()
             if (activeRoot != null) {
@@ -400,8 +391,10 @@ class UiTreeExtractor {
                     pictureInPicture = false,
                     hasRoot = true,
                     bounds = rect.toBoundsDto(),
+                    role = WindowClassifier.ROLE_MAIN,
+                    coordinateSpace = WindowClassifier.SPACE_SCREEN,
                 )
-                listOf(snap to activeRoot)
+                if (role == null || role == snap.role) listOf(snap to activeRoot) else emptyList()
             } else {
                 emptyList()
             }
@@ -559,16 +552,7 @@ class UiTreeExtractor {
             appendLine("# $snapHeader (nodes=${resp.totalNodes}, truncated=${resp.truncated})")
             for (wt in resp.windows) {
                 val w = wt.window
-                val flags = buildList {
-                    if (w.active) add("active")
-                    if (w.focused) add("focused")
-                    add("layer=${w.layer}")
-                    add("display=${w.displayId}")
-                }.joinToString(",")
-                appendLine(
-                    "## Window id=${w.id} pkg=${w.packageName ?: "?"} title=${quoteOrNull(w.title)} " +
-                        "bounds=(${w.bounds.left},${w.bounds.top},${w.bounds.right},${w.bounds.bottom}) [$flags]"
-                )
+                appendLine(formatCompactWindow(w))
                 fun emit(node: UiNodeDto, indent: Int) {
                     val show = indent == 0 || isNodeInteresting(node)
                     if (show) {
@@ -581,6 +565,55 @@ class UiTreeExtractor {
                     }
                 }
                 wt.root?.let { emit(it, 0) }
+            }
+        }
+
+        /** [windows] must be sorted by preference. An explicit [windowId] always wins over [allWindows]. */
+        internal fun <T : Any> pickWindows(
+            windows: List<Pair<WindowSnapshot, T?>>,
+            windowId: Int?,
+            pkg: String?,
+            allWindows: Boolean,
+            role: String?,
+        ): List<Pair<WindowSnapshot, T?>> {
+            val mapped = windows.filter { role == null || it.first.role == role }
+            return when {
+                windowId != null -> mapped.filter { it.first.id == windowId }
+                allWindows -> mapped.filter { it.second != null }
+                !pkg.isNullOrBlank() -> mapped.filter { it.first.packageName == pkg }
+                role != null -> mapped.filter { it.second != null }
+                else -> {
+                    val picked = mapped.firstOrNull {
+                        it.first.active && it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                            it.second != null && it.first.packageName != "com.picoxr.systemui"
+                    } ?: mapped.firstOrNull {
+                        it.first.focused && it.second != null
+                    } ?: mapped.firstOrNull {
+                        it.first.type == AccessibilityWindowInfo.TYPE_APPLICATION &&
+                            it.second != null && it.first.packageName != "com.picoxr.systemui"
+                    } ?: mapped.firstOrNull { it.second != null }
+                    listOfNotNull(picked)
+                }
+            }
+        }
+
+        fun formatCompactWindow(w: WindowSnapshot): String = buildString {
+            val flags = buildList {
+                if (w.active) add("active")
+                if (w.focused) add("focused")
+                add("layer=${w.layer}")
+                add("display=${w.displayId}")
+                add("type=${w.typeName}")
+                add("role=${w.role}")
+                add("coords=${w.coordinateSpace}")
+                w.parentWindowId?.let { add("parent=$it") }
+            }.joinToString(",")
+            append(
+                "## Window id=${w.id} pkg=${w.packageName ?: "?"} title=${quoteOrNull(w.title)} " +
+                    "bounds=(${w.bounds.left},${w.bounds.top},${w.bounds.right},${w.bounds.bottom}) [$flags]",
+            )
+            if (w.coordinateSpace != WindowClassifier.SPACE_SCREEN) {
+                append("\n# Coordinates below are not confirmed screen coordinates. Click by ref or selector with windowId=${w.id}, not by x/y.")
             }
         }
 
@@ -646,6 +679,7 @@ class UiTreeExtractor {
                 pictureInPicture = w.isInPictureInPictureMode,
                 hasRoot = root != null,
                 bounds = rect.toBoundsDto(),
+                parentWindowId = runCatching { w.parent?.id }.getOrNull(),
             )
         }
 

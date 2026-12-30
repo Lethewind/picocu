@@ -227,8 +227,7 @@ class Audit:
                      "app/src/main/assets/licenses/NOTICE.txt"):
             if not (ROOT / name).is_file():
                 self.fail("MISSING", name)
-        license_text = (ROOT / "LICENSE").read_text()
-        if "MIT License" not in license_text or "Permission is hereby granted, free of charge" not in license_text:
+        if "SPDX-License-Identifier: MIT" not in (ROOT / "LICENSE").read_text():
             self.fail("LICENSE", "LICENSE")
         ignores = (ROOT / ".gitignore").read_text().splitlines()
         for rule in ("*.jks", "*.keystore", "*.p12", "*.pem", "*.token", ".env*", "!.env.example",

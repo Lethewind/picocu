@@ -1,4 +1,4 @@
-PicoCU 0.6.4
+PicoCU 0.6.5
 
 Android runtime components from JetBrains and the Kotlin contributors
 Kotlin standard library 2.4.21 (https://github.com/JetBrains/kotlin)

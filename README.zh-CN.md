@@ -1,4 +1,4 @@
-# PicoCU v0.6.4
+# PicoCU v0.6.5
 
 [English](README.md)
 
@@ -12,7 +12,7 @@ PicoCU 让 Python 自动化工具与读屏助手操控 PICO 头显上的 Android
 
 ## 状态
 
-调试预览版，versionCode 12。面向 PICO OS 6.4 和 Android API 32+ 设备及模拟器。本版覆盖主机和 JVM 回归，头显、模拟器及其他 XR 设备待验证。
+调试预览版，versionCode 13。面向 PICO OS 6.4 和 Android API 32+ 设备及模拟器。本版覆盖主机和 JVM 回归，头显、模拟器及其他 XR 设备待验证。
 
 ## 快速开始
 

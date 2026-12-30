@@ -34,6 +34,13 @@ data class WindowSnapshot(
     val pictureInPicture: Boolean,
     val hasRoot: Boolean,
     val bounds: BoundsDto,
+    /** Same value as [id], under the name used by queries and actions. */
+    val windowId: Int = id,
+    val parentWindowId: Int? = null,
+    /** One of [WindowClassifier.ROLES]. */
+    val role: String = WindowClassifier.ROLE_UNKNOWN,
+    /** Coordinates of this window and its nodes: screen, window_local or unknown. */
+    val coordinateSpace: String = WindowClassifier.SPACE_UNKNOWN,
 )
 
 @Serializable
@@ -149,6 +156,8 @@ data class ActionRequest(
     val endRadius: Float? = null,
     val durationMs: Long? = null,
     val displayId: Int = 0,
+    /** Binds a coordinate gesture to one window. Node actions use [NodeQuery.windowId]. */
+    val windowId: Int? = null,
     val query: NodeQuery? = null,
     val text: String? = null,
     val submit: Boolean = false,

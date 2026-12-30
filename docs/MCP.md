@@ -1,4 +1,4 @@
-# PicoCU v0.6.4 MCP Server & `pico-type` Guide / 使用指南
+# PicoCU v0.6.5 MCP Server & `pico-type` Guide / 使用指南
 
 `PicoCU` 提供零第三方依赖（纯 Python 标准库）的 **标准 MCP Server（JSON-RPC 2.0 over stdio，协议版本 `2024-11-05`）** 与 **跨机文字直输工具 `bin/pico-type`**，用于让任意多模态 AI Agent 或开发者电脑直接感知、操控 PICO OS / Android XR 头显。
 
@@ -42,6 +42,7 @@ Token resolution follows strict unified precedence:
 | `PICOCU_TOKEN_FILE` | *(unset)* | Path to a file containing the Bearer token (first non-empty, non-`#` line). Used when neither explicit arg nor `PICOCU_TOKEN` is set. |
 | `PICOCU_BRIDGE_CMD` | *(unset)* | Optional pluggable bridge command (overrides direct HTTP; communicates via JSON envelope over stdin/stdout). |
 | `PICOCU_TIMEOUT` | `15` | Default HTTP request timeout in seconds (must be positive). |
+| `PICOCU_SSH_TIMEOUT` | `30` | SSH handshake limit in seconds (5 to 120) for `PICOCU_BRIDGE_CMD`, overridden by `--ssh-timeout`. Added to the request timeout. |
 | `PICOCU_RETRIES` | `2` | Retry count for idempotent `GET` requests on transient network/502-504 failures. |
 | `PICOCU_MAX_SCREENSHOT_BYTES` | `10485760` | Maximum screenshot response payload size in bytes (10 MiB default). |
 | `PICOCU_MCP_ALLOW_INSTALL` | `0` *(disabled)* | Set to `1` (or pass `--allow-install`) to expose and enable `picocu_install`. Disabled by default. |
@@ -147,17 +148,17 @@ Duplicate JSON fields are rejected before dispatch. All tool calls are strictly 
 
 | Tool | Endpoint | Description |
 |---|---|---|
-| `picocu_health` | `GET /v1/health` (or `/v1/ping` when `pingOnly=true`) | PicoCU 0.6.4 reports `healthStatus` and `serviceLifecycle`. An empty window list while connected returns `ok=false`, `degraded` and a recovery `hint`. Use `target=local` with `serial` for local ADB forward recovery. |
-| `picocu_windows` | `GET /v1/windows` | List spatial/interactive windows (`id`, `packageName`, `title`, `bounds`, `active`). |
-| `picocu_tree` | `GET /v1/tree` | Dump UI tree with `@ref` handles and `snapshotId` (`windowId`, `pkg`, `interactiveOnly`, `allWindows`, `sinceSnapshot`, `format`). |
+| `picocu_health` | `GET /v1/health` (or `/v1/ping` when `pingOnly=true`) | PicoCU 0.6.5 reports `healthStatus` and `serviceLifecycle`. An empty window list while connected returns `ok=false`, `degraded` and a recovery `hint`. Use `target=local` with `serial` for local ADB forward recovery. |
+| `picocu_windows` | `GET /v1/windows` | List spatial/interactive windows (`windowId`, `packageName`, `title`, `type`, `layer`, `bounds`, `focused`, `active`, `role`, `coordinateSpace`). Use bounds for gestures only when `coordinateSpace` is `screen`. |
+| `picocu_tree` | `GET /v1/tree` | Dump UI tree with `@ref` handles and `snapshotId` (`windowId`, `role`, `pkg`, `interactiveOnly`, `allWindows`, `sinceSnapshot`, `format`). |
 | `picocu_events` | `GET /v1/events` | Fetch recent accessibility events (`sinceMs`, `limit`). |
 | `picocu_screenshot` | `GET /v1/screenshot` or local `bin/pico-cu` for `pico-xr` | Capture window/display screenshot (default `maxWidth=1280` with size cap; optional Skydive `diff`, `session`, `zoom` — auto-generates a stable `session` when `diff=true` omits it). Returns **native MCP `image` content block (`base64` + `mimeType`)** plus JSON metadata text (or metadata-only when `diff=true` returns HTTP `200` JSON `unchanged=true` or `304 Not Modified`). |
 | `picocu_zoom_region` | `GET /v1/screenshot?zoom=x,y,w,h` | Capture a lossless local crop region (`x`, `y`, `w`, `h`) without downscaling (Skydive v0.4.0+). Returns native MCP `image` + metadata; returns `UNSUPPORTED_ENDPOINT` with fallback guidance on older v0.3.x headsets. |
 | `picocu_run_steps` | `POST /v1/run_steps` | Execute a batch of safe action steps (`steps`, `stopOnError`, `observe`, `sinceSnapshot`) on Skydive v0.4.0+ headsets (`action` in `click`/`set_text`/`scroll`/`swipe`/`wait`/`global`). Reports `isError=true` on HTTP `200 ok=false`, `403`, or `423`; returns `UNSUPPORTED_ENDPOINT` advising single-step fallback on v0.3.x headsets. |
-| `picocu_click` | `POST /v1/action` | Click or long-click a node by `@ref`/selector (`click_node`/`long_click_node`) or tap coordinates `(x, y)` (`tap`/`long_press`). Coordinates are preserved even with `windowId`/`pkg`/`index` and rejected if combined with node selectors. |
+| `picocu_click` | `POST /v1/action` | Click or long-click a node by `@ref`/selector (`click_node`/`long_click_node`) or tap coordinates `(x, y)` (`tap`/`long_press`). With coordinates, `windowId` refuses the tap unless it is inside that window's screen bounds (device 0.6.5). Coordinates are rejected if combined with node selectors. |
 | `picocu_type` | `POST /v1/wait` + `POST /v1/action` | Enter UTF-8 text into a targeted node (`ref`+`snapshotId` or selector — waits and resolves exact `ref`+`snapshotId`, fails without falling back to focused field if unmatched) or into the focused field when no selector is given (`set_text`). |
 | `picocu_push_text` | `POST /v1/action` | Inject host text/URL/clipboard string directly into the currently focused input box (`set_text`, `clear`, `submit`). |
-| `picocu_gesture` | `POST /v1/action` | Dispatch native gestures: `tap`, `double_tap`, `long_press`, `swipe`, `pinch`. |
+| `picocu_gesture` | `POST /v1/action` | Dispatch native gestures: `tap`, `double_tap`, `long_press`, `swipe`, `pinch`. Optional `windowId` applies the same window check. |
 | `picocu_scroll` | `POST /v1/action` | Scroll a container by node selector (`scroll_forward` / `scroll_backward`); when no node selector is provided, automatically degrades to a safe directional `swipe` gesture across the active/target window bounds (aligned with device `ActionExecutor` requiring `query` for node scroll). |
 | `picocu_global` | `POST /v1/action` | Trigger global action (`global`: `back`, `home`, `recents`, `notifications`, `quick_settings`, `take_screenshot`, `dismiss_notification_shade`). |
 | `picocu_wait` | `POST /v1/wait` | Wait for a target node to appear or disappear (`gone`, `timeoutMs`, `pollMs`). |
@@ -276,7 +277,8 @@ For HTTP-backed calls with `PICOCU_BRIDGE_CMD` set, `PicoCuClient` sends one JSO
     "headers": {"Authorization": "Bearer ..."},
     "bodyBase64": null,
     "bodyFile": null,
-    "timeout": 15.0
+    "timeout": 15.0,
+    "sshTimeout": 30
   }
   ```
 - **Response (`stdout`)**:
@@ -287,6 +289,8 @@ For HTTP-backed calls with `PICOCU_BRIDGE_CMD` set, `PicoCuClient` sends one JSO
     "bodyBase64": "eyJvayI6dHJ1ZX0="
   }
   ```
+
+- **Failure (`stderr`, optional)**: exit non-zero with `{"errorCode": "...", "stage": "jump_host_timeout", "reason": "handshake_timeout"}`. The client accepts the stages listed in the [CLI reference](CLI.md) and rebuilds the message from fixed text. `PICOCU_SSH_TIMEOUT` is also set in the bridge's environment.
 
 ---
 

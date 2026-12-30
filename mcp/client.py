@@ -27,11 +27,15 @@ if __package__:
     from .device_contract import (
         BRIDGE_ERRORS, LOCAL_ADB_PORT, bridge_connection_code, bridge_details, bridge_error,
         complete_xr_image, diagnose_health, xr_capture_kind, xr_error, xr_image_size,
+        SSH_TIMEOUT_DEFAULT, TUNNEL_STAGES, WINDOW_ROLES, parse_ssh_timeout, tunnel_error,
+        has_window_bound_gesture, window_gesture_error, window_metadata_error,
     )
 else:
     from device_contract import (
         BRIDGE_ERRORS, LOCAL_ADB_PORT, bridge_connection_code, bridge_details, bridge_error,
         complete_xr_image, diagnose_health, xr_capture_kind, xr_error, xr_image_size,
+        SSH_TIMEOUT_DEFAULT, TUNNEL_STAGES, WINDOW_ROLES, parse_ssh_timeout, tunnel_error,
+        has_window_bound_gesture, window_gesture_error, window_metadata_error,
     )
 
 DEFAULT_PICOCU_URL = "http://127.0.0.1:18765"
@@ -270,6 +274,17 @@ class PicoCuBridgeError(PicoCuError):
     pass
 
 
+class PicoCuTunnelError(PicoCuConnectionError):
+    """Rebuilt from fixed text. The bridge command's own output may name hosts or users."""
+
+    def __init__(self, stage: str, reason: Any = None, ssh_timeout: Optional[int] = None) -> None:
+        self.diagnosis = tunnel_error(stage, reason if isinstance(reason, str) else None, ssh_timeout)
+        super().__init__(self.diagnosis["error"], code=self.diagnosis["errorCode"])
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {**self.diagnosis, "code": self.code}
+
+
 class LocalHealthError(PicoCuConnectionError):
     def __init__(self, code: str, bridge: Dict[str, Any], *, retryable: bool = False) -> None:
         super().__init__(BRIDGE_ERRORS[code], code=code, retryable=retryable)
@@ -340,6 +355,17 @@ class ScreenshotResult:
             meta["height"] = self.height
         if self.window_id is not None:
             meta["windowId"] = self.window_id
+        for key, header in (
+            ("windowRole", "x-picocu-window-role"),
+            ("windowType", "x-picocu-window-type"),
+            ("windowBounds", "x-picocu-window-bounds"),
+            ("coordinateSpace", "x-picocu-coordinate-space"),
+        ):
+            if self.headers.get(header):
+                meta[key] = self.headers[header]
+        focused = _parse_bool_header(self.headers, "x-picocu-window-focused")
+        if focused is not None:
+            meta["windowFocused"] = focused
         if self.display_id is not None:
             meta["displayId"] = self.display_id
         if self.duration_ms is not None:
@@ -666,11 +692,13 @@ class SubprocessBridgeTransport:
     """Pluggable transport invoking an external bridge command via JSON stdin/stdout.
 
     Protocol:
-      stdin JSON:  {"method", "path", "query", "headers", "bodyBase64", "bodyFile", "timeout"}
+      stdin JSON:  {"method", "path", "query", "headers", "bodyBase64", "bodyFile", "timeout", "sshTimeout"}
+      stderr JSON on failure (optional): {"errorCode", "stage", "reason"} with a stage from TUNNEL_STAGES
       stdout JSON: {"status": int, "headers": {...}, "bodyBase64": "..."} (or "body": str|dict)
     """
 
-    def __init__(self, bridge_cmd: str) -> None:
+    def __init__(self, bridge_cmd: str, ssh_timeout: int = SSH_TIMEOUT_DEFAULT) -> None:
+        self.ssh_timeout = ssh_timeout
         try:
             argv = shlex.split(bridge_cmd.strip())
         except ValueError as exc:
@@ -703,6 +731,7 @@ class SubprocessBridgeTransport:
             "bodyBase64": base64.b64encode(body).decode("ascii") if body is not None else None,
             "bodyFile": str(body_file.resolve()) if body_file is not None else None,
             "timeout": timeout,
+            "sshTimeout": self.ssh_timeout,
         }
         payload = json.dumps(envelope, ensure_ascii=False).encode("utf-8")
         try:
@@ -711,7 +740,9 @@ class SubprocessBridgeTransport:
                 input=payload,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
-                timeout=max(5.0, timeout + 5.0),
+                # A slow SSH login must not consume the request's own budget.
+                timeout=max(5.0, timeout + 5.0) + self.ssh_timeout,
+                env={**os.environ, "PICOCU_SSH_TIMEOUT": str(self.ssh_timeout)},
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -731,6 +762,11 @@ class SubprocessBridgeTransport:
             ) from None
 
         if proc.returncode != 0:
+            failure = _cli_error(proc.stderr or b"")
+            stage = failure.get("stage")
+            if isinstance(stage, str) and stage in TUNNEL_STAGES:
+                reason = failure.get("reason")
+                raise PicoCuTunnelError(stage, reason, self.ssh_timeout if reason else None)
             raise PicoCuBridgeError(
                 f"Bridge command exited with code {proc.returncode}",
                 code="BRIDGE_ERROR",
@@ -1035,6 +1071,7 @@ class PicoCuClient:
         token_file: Optional[str] = None,
         bridge_cmd: Optional[str] = None,
         timeout: Optional[float] = None,
+        ssh_timeout: Optional[int] = None,
         max_retries: Optional[int] = None,
         retry_backoff: float = DEFAULT_RETRY_BACKOFF_SEC,
         insecure_tls: bool = False,
@@ -1084,7 +1121,12 @@ class PicoCuClient:
             )
 
         if self._bridge_cmd:
-            self._transport: Any = SubprocessBridgeTransport(self._bridge_cmd)
+            raw_ssh = ssh_timeout if ssh_timeout is not None else (environ.get("PICOCU_SSH_TIMEOUT") or "").strip()
+            try:
+                ssh_limit = SSH_TIMEOUT_DEFAULT if raw_ssh == "" else parse_ssh_timeout(raw_ssh)
+            except ValueError as exc:
+                raise PicoCuValidationError(str(exc), code="INVALID_ARGUMENT") from None
+            self._transport: Any = SubprocessBridgeTransport(self._bridge_cmd, ssh_limit)
         else:
             transport = DirectHttpTransport(self.base_url, insecure_tls=insecure_tls)
             if self._token and transport.scheme == "http" and not is_private_or_loopback_host(transport.host):
@@ -1110,7 +1152,7 @@ class PicoCuClient:
         return (self._token,) if self._token else ()
 
     def _build_headers(self, extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-        headers: Dict[str, str] = {"User-Agent": "PicoCU-MCP/0.6.4"}
+        headers: Dict[str, str] = {"User-Agent": "PicoCU-MCP/0.6.5"}
         if self._token:
             headers["Authorization"] = f"Bearer {self._token}"
         if extra:
@@ -1361,6 +1403,11 @@ class PicoCuClient:
         except (OSError, ValueError):
             raise PicoCuBridgeError("Invalid local health response", code="BRIDGE_INVALID_RESPONSE") from None
 
+    @staticmethod
+    def _check_windows(error: Optional[Tuple[str, str]]) -> None:
+        if error:
+            raise PicoCuValidationError(error[1], code=error[0])
+
     def windows(self) -> Dict[str, Any]:
         return self._request_json("GET", "/v1/windows")
 
@@ -1384,9 +1431,15 @@ class PicoCuClient:
         since_snapshot: Optional[int] = None,
         fmt: str = "compact",
         update_snapshot_cache: bool = True,
+        role: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if role is not None:
+            if role not in WINDOW_ROLES:
+                raise PicoCuValidationError(f"role must be one of {', '.join(WINDOW_ROLES)}", code="INVALID_ARGUMENT")
+            self._check_windows(window_metadata_error(self.windows()))
         query: Dict[str, Any] = {
             "windowId": window_id,
+            "role": role,
             "pkg": pkg,
             "maxDepth": max_depth,
             "maxNodes": max_nodes,
@@ -1683,6 +1736,8 @@ class PicoCuClient:
             if not step_copy.get("action") and isinstance(step_copy.get("op"), str) and step_copy["op"].strip():
                 step_copy["action"] = step_copy["op"].strip()
             normalized_steps.append(step_copy)
+        if has_window_bound_gesture(normalized_steps):
+            self._check_windows(window_metadata_error(self.windows()))
 
         if since_snapshot is not None:
             if isinstance(since_snapshot, bool) or not isinstance(since_snapshot, int) or since_snapshot < 1:
@@ -1922,6 +1977,9 @@ class PicoCuClient:
                 "y": y,
                 "displayId": display_id if display_id is not None else 0,
             }
+            if window_id is not None:
+                self._check_windows(window_gesture_error(self.windows(), window_id))
+                payload["windowId"] = window_id
             return self._post_action(payload)
 
         effective_sid = snapshot_id if snapshot_id is not None else (self._last_snapshot_id if ref is not None else None)
@@ -2122,6 +2180,7 @@ class PicoCuClient:
         end_radius: Optional[float] = None,
         duration_ms: Optional[int] = None,
         display_id: int = 0,
+        window_id: Optional[int] = None,
     ) -> Dict[str, Any]:
         kind = gesture_type.strip().lower()
         allowed = ("tap", "double_tap", "long_press", "swipe", "drag", "pinch")
@@ -2147,6 +2206,9 @@ class PicoCuClient:
             if val is not None:
                 payload[key] = val
 
+        if window_id is not None:
+            self._check_windows(window_gesture_error(self.windows(), window_id))
+            payload["windowId"] = window_id
         return self._post_action(payload)
 
     def _resolve_swipe_bounds_for_scroll(
@@ -2155,7 +2217,7 @@ class PicoCuClient:
         window_id: Optional[int],
         pkg: Optional[str],
         display_id: Optional[int],
-    ) -> Tuple[Dict[str, int], int]:
+    ) -> Tuple[Dict[str, int], int, Optional[int]]:
         """Resolve safe window/screen bounds and displayId for selector-less scroll swipe fallback."""
         selected_win: Optional[Dict[str, Any]] = None
         try:
@@ -2210,6 +2272,12 @@ class PicoCuClient:
             if selected_win is None and win_list:
                 selected_win = win_list[0]
 
+        bound_id: Optional[int] = None
+        # Older bridges send no coordinate space. Keep their previous behavior.
+        if selected_win is not None and "coordinateSpace" in selected_win:
+            bound_id = selected_win.get("id")
+            self._check_windows(window_gesture_error({"windows": [selected_win]}, bound_id))
+
         bounds = dict(DEFAULT_SWIPE_BOUNDS)
         if selected_win is not None and isinstance(selected_win.get("bounds"), dict):
             raw_b = selected_win["bounds"]
@@ -2233,7 +2301,7 @@ class PicoCuClient:
             else:
                 eff_display = 0
 
-        return bounds, eff_display
+        return bounds, eff_display, bound_id
 
     def scroll(
         self,
@@ -2270,7 +2338,7 @@ class PicoCuClient:
                     "(ref/text/textContains/desc/descContains/viewId/className)",
                     code="INVALID_ARGUMENT",
                 )
-            bounds, eff_display = self._resolve_swipe_bounds_for_scroll(
+            bounds, eff_display, bound_id = self._resolve_swipe_bounds_for_scroll(
                 window_id=window_id,
                 pkg=pkg,
                 display_id=display_id,
@@ -2298,6 +2366,8 @@ class PicoCuClient:
                 "durationMs": 300,
                 "displayId": eff_display,
             }
+            if bound_id is not None:
+                swipe_payload["windowId"] = bound_id
             return self._post_action(swipe_payload)
 
         effective_sid = snapshot_id if snapshot_id is not None else (self._last_snapshot_id if ref is not None else None)

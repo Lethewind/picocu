@@ -149,6 +149,7 @@ class ActionExecutor(
     suspend fun execute(service: AccessibilityService, req: ActionRequest, observe: Boolean = false): ActionResponse {
         val start = System.currentTimeMillis()
         val type = req.type.lowercase()
+        windowGestureError(service, req, type)?.let { return it }
         val resp = when (type) {
             "tap" -> handleTap(service, req)
             "double_tap" -> handleDoubleTap(service, req)
@@ -165,6 +166,21 @@ class ActionExecutor(
             else -> ActionResponse(ok = false, action = type, detail = "Unknown action type: $type")
         }
         return resp.copy(durationMs = System.currentTimeMillis() - start)
+    }
+
+    /** Checks window-bound gestures against live windows, so stale or local coordinates never reach another window. */
+    private fun windowGestureError(service: AccessibilityService, req: ActionRequest, type: String): ActionResponse? {
+        val windowId = req.windowId ?: return null
+        val radius = maxOf(req.startRadius ?: 150f, req.endRadius ?: 300f, 10f)
+        val points = when (type) {
+            "tap", "double_tap", "long_press" -> listOf(req.x to req.y)
+            "swipe", "drag" -> listOf(req.x1 to req.y1, req.x2 to req.y2)
+            "pinch" -> listOf(req.cx?.minus(radius) to req.cy, req.cx?.plus(radius) to req.cy)
+            else -> return null
+        }.map { (x, y) -> if (x == null || y == null) return null else x to y }
+        val error = WindowClassifier.gestureError(treeExtractor.getWindows(service), windowId, req.displayId, points)
+            ?: return null
+        return ActionResponse(ok = false, action = type, detail = error.message, errorCode = error.code)
     }
 
     private suspend fun handleTap(service: AccessibilityService, req: ActionRequest): ActionResponse {
@@ -360,6 +376,22 @@ class ActionExecutor(
         // Never fall back to blind coordinate tap for @ref queries (prevents mis-clicking stale/shifted UI)
         val effectiveTapFallback = allowTapFallback && !isRefQuery
         if (effectiveTapFallback && bounds.width > 0 && bounds.height > 0) {
+            val windowError = WindowClassifier.gestureError(
+                treeExtractor.getWindows(service),
+                entry.windowId,
+                req.displayId,
+                listOf(bounds.centerX.toFloat() to bounds.centerY.toFloat()),
+            )
+            if (windowError != null) {
+                return ActionResponse(
+                    ok = false,
+                    action = req.type,
+                    detail = "Node action failed and fallback tap was refused: ${windowError.message}",
+                    matchedRef = publicRef,
+                    matchedBounds = bounds,
+                    errorCode = windowError.code,
+                )
+            }
             // The gate only vetted the node's window; a coordinate tap lands on whatever is on top right now
             val tapBlockedRule = tapGuard(bounds.centerX.toFloat(), bounds.centerY.toFloat(), req.displayId)
             if (tapBlockedRule != null) {

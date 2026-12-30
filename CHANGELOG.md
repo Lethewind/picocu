@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.6.5
+
+- Android version code 13. The SSH handshake limit for relay targets is
+  configurable with `--ssh-timeout` or `PICOCU_SSH_TIMEOUT` (5 to 120 seconds,
+  default 30, previously fixed at 10). It is added to the time allowed for the
+  remote command. MCP passes it to `PICOCU_BRIDGE_CMD`.
+- Relay failures report a stage: `jump_host_timeout`, `relay_host_unreachable`,
+  `forward_bind_failed`, `adb_target_offline` or `adb_unauthorized`. Output
+  omits addresses, users and raw SSH messages. A failed SSH login no longer
+  triggers a LAN attempt through the same relay.
+- Windows report `windowId`, `parentWindowId`, `role` and `coordinateSpace`.
+  Trees accept a `role` filter and window screenshots describe their window.
+- Gestures, coordinate clicks and batch steps accept `windowId`. They are
+  refused when the window is gone, uses local or unknown coordinates, is on
+  another display or does not contain the point. Fallback taps and selectorless
+  scrolls use the same check.
+- `picocu_click` and batch steps no longer ignore `windowId` when given
+  coordinates. These calls and `role` filters are refused on older devices.
+- An explicit `windowId` takes precedence over `all` in `/v1/tree`.
+
 ## 0.6.4
 
 - Android version code 12. Shared CLI and MCP health diagnostics cover empty

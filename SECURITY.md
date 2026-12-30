@@ -1,6 +1,6 @@
 # PicoCU security policy
 
-The v0.6.4 debug preview is for controlled testing. Security fixes target the
+The v0.6.5 debug preview is for controlled testing. Security fixes target the
 current development line. Report issues privately to Lethewind using the
 repository's private vulnerability reporting channel when enabled. If the
 channel is unavailable, request a private contact from the maintainer before

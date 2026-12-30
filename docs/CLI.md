@@ -1,4 +1,4 @@
-# PicoCU v0.6.4 命令行参考
+# PicoCU v0.6.5 命令行参考
 
 在检出目录中把 `bin/` 加入 PATH，或将下文的 `pico-cu` 写为 `./bin/pico-cu`。保留同级 `mcp/` 目录。
 
@@ -6,10 +6,36 @@
 
 - 默认 `--target local`。本机 `auto` 和 `adb` 使用 ADB 转发到设备回环端口 18765，主机端口 18767。多台设备使用 `--serial`。本地 LAN 要显式选择 `--transport lan`。
 - 可选的 Windows SSH 中继通过 `PICOCU_SSH_HOST` 启用，值为操作者的 SSH 主机或别名。可指定 `PICOCU_SSH_CONFIG`、`PICOCU_WIN_ADB`，默认使用配置目录已有的 ssh_config 或系统 SSH 配置，以及中继 PATH 的 adb.exe。主机需有 SSH 和 SCP，中继需有 PowerShell、curl 和 ADB。
+- 慢速跳板可用 `--ssh-timeout 秒数`（写在子命令之前）或 `PICOCU_SSH_TIMEOUT` 调整 SSH 握手时限，取整数 5 到 120，默认 30，参数优先。远端命令的执行时间另计。
 - 中继目标 `--target pico` 默认优先 ADB，ADB 不可用时可回退 LAN。传输结果不确定的写操作禁止自动重放。`--target pico-lan` 直接使用中继 LAN，`--target emulator` 通过中继选择唯一模拟器。可用 `--serial` 指定设备，未指定时需要 ADB 能唯一解析目标。
 - `PICOCU_CONFIG_DIR` 可指定配置目录。默认使用 `$XDG_CONFIG_HOME/picocu` 或 `~/.config/picocu`，macOS 无 XDG 时用 `~/Library/Application Support/PicoCU`，Windows 用 `%APPDATA%/PicoCU`。升级复用旧目录时将变量指向原目录，按需显式指定中继地址、路径和模拟器序列号。
 - CLI 按 `PICOCU_TOKEN`、`--token-file`、`PICOCU_TOKEN_FILE`、目标专属文件顺序读取。默认本地文件为 `picocu-local.token`，中继头显目标共享 `picocu.token`，模拟器独立。Unix 凭证文件权限为 0600。可通过 `PICOCU_LAN_ENDPOINT_FILE` 和 `PICOCU_SNAPSHOT_FILE` 覆盖端点与快照路径。
 - `lan-bootstrap` 通过 ADB 同步调试包凭据、授予安装未知应用权限并开启明文 LAN。仅在可信隔离网络按需使用。默认不启用。认证发现验证响应签名，`--show-ip` 会显示明文地址。仅缓存唯一的已认证设备。旧版无认证标记的缓存会重新发现，多台设备用 `--lan-host` 明确选择。`tokenPreview` 显示 SHA-256 摘要前 8 位。
+
+### 中继分层诊断
+
+中继连接失败时退出 2，标准错误输出的 JSON 含 `errorCode`、`stage` 和 `hint`，SSH 失败时还有 `reason`。输出不含主机地址、用户名和 SSH 原文。`doctor` 将同一诊断放在 `adb.diagnosis`。
+
+| `stage` | 含义 | 处理 |
+|---|---|---|
+| `jump_host_timeout` | SSH 握手未在时限内完成，**设备状态未知** | 增大 `--ssh-timeout` 后重试 |
+| `relay_host_unreachable` | 跳板或中继拒绝连接，或认证、主机指纹、域名解析失败，见 `reason` | 核对中继主机和 SSH 配置 |
+| `forward_bind_failed` | 端口转发失败 | 在中继主机检查 `adb forward --list` 和端口占用 |
+| `adb_target_offline` | 中继正常，ADB 没有唯一可用的设备 | 重新连接无线 ADB，或用 `--serial` 指定 |
+| `adb_unauthorized` | 设备尚未授权 ADB 调试 | 在头显中允许调试 |
+
+超时发生时无法区分慢的是跳板还是中继，两者都归入 `jump_host_timeout`。SSH 登录失败后不再尝试 LAN，因为中继目标的 LAN 请求也经过同一条 SSH 连接。
+
+### 多窗口与坐标
+
+`windows` 和 `tree` 为每个窗口标注 `windowId`、`type`、`layer`、`bounds`、`focused`、`active`、包名、`role` 和 `coordinateSpace`。用 `tree --window ID` 或 `tree --role subwindow` 筛选。
+
+- `role`：`main`、`subwindow`、`popup`、`input_method`、`system`、`overlay` 或 `unknown`。
+- `coordinateSpace`：`screen` 可用于坐标点击。`window_local` 表示子窗局部坐标，`unknown` 表示无法确认，两者都要用 `click --window ID --text ...` 等选择器操作。
+
+系统不直接提供坐标系，`role` 和 `coordinateSpace` 由父窗口、标题、包名、显示屏和边界推断。同一应用的多个独立窗口中，面积较小的会标为 `subwindow`。
+
+`tap`、`double-tap`、`long-press`、`swipe` 和 `pinch` 可加 `--window ID` 与 `--display ID`。指定窗口后，窗口不存在、坐标系未确认、显示屏不符或坐标越界都会拒绝执行。未指定 `--window` 时按屏幕坐标直接发送。绑定窗口和按角色筛选要求设备端为 0.6.5。
 
 ## 能力一览
 
@@ -25,7 +51,7 @@
 | `pico-cu launch PKG_OR_COMPONENT [--clear-task]` | 拉起应用（LAN 模式下自动走 `POST /v1/launch`，中继 `pico` 的 `auto` 在 ADB 离线时切 LAN） |
 | `pico-cu status` 或 `pico-cu health` | 查看设备版本、服务状态、LAN 状态、装包权限、焦点窗口与截屏能力。用 `pico-cu --version` 查看本地 CLI 版本 |
 | `pico-cu windows` | 列出当前空间中的所有窗口（ID、包名、标题、坐标、active/focused） |
-| `pico-cu tree [--window ID \| --pkg PKG] [--all] [--include-invisible] [--interactive] [--since SNAP_ID] [--json]` | 生成控件树和 `@ref`，支持增量差分。默认穿过不可见的空间容器查找可见子控件。`--all` 展开所有窗口，`--include-invisible` 保留不可见节点 |
+| `pico-cu tree [--window ID \| --pkg PKG] [--role ROLE] [--all] [--include-invisible] [--interactive] [--since SNAP_ID] [--json]` | 生成控件树和 `@ref`，支持增量差分。默认穿过不可见的空间容器查找可见子控件。`--all` 展开所有窗口，`--include-invisible` 保留不可见节点 |
 | `pico-cu shot -o out.png [--mode auto\|pico-xr\|window\|display] [--diff] [--session ID] [--zoom X,Y,W,H]` | 原生 XR 截屏沿用头显的窗口或视野模式。HTTP 窗口/显示屏截图支持 Skydive 视觉差分与无损局部放大 |
 | `pico-cu run-steps --file examples/steps.json [--continue-on-error] [--no-observe] [--since SNAP_ID]` | 端侧单轮批执行安全交互步骤并可选返回语义验证与增量树差分（`POST /v1/run_steps`） |
 | `pico-cu clipboard watch [--after SEQ] [--wait-ms 25000] [--client-id ID] [--stdout-only]` | 长轮询头显随行助手外发队列，净化 ANSI/BiDi/NUL 后写入主机剪贴板并回执 `ack` |
@@ -40,7 +66,7 @@
 
 ### 连接健康与失绑诊断
 
-PicoCU `0.6.4`（`versionCode=12`）的 `pico-cu status` 和 `pico-cu health` 都读取鉴权接口 `GET /v1/health`。HTTP 200 表示收到诊断结果。自动化调用可检查 `ok` 和命令退出码。主机也会检查旧版响应中的 `serviceConnected`、`windowCount` 或 `windows`。
+PicoCU `0.6.5`（`versionCode=13`）的 `pico-cu status` 和 `pico-cu health` 都读取鉴权接口 `GET /v1/health`。HTTP 200 表示收到诊断结果。自动化调用可检查 `ok` 和命令退出码。主机也会检查旧版响应中的 `serviceConnected`、`windowCount` 或 `windows`。
 
 | `healthStatus` | 诊断与恢复 | CLI 退出码 |
 |---|---|---|

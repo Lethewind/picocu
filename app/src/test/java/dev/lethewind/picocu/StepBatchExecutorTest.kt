@@ -63,6 +63,20 @@ class StepBatchExecutorTest {
     }
 
     @Test
+    fun windowIdBindsCoordinatesInsteadOfClickingTheWindowRoot() = runBlocking {
+        val seen = ArrayList<ActionRequest>()
+        val rig = Rig { seen.add(it); ActionResponse(true, it.type) }
+        val (status, _) = rig.run(
+            """{"steps":[{"action":"click","windowId":7,"x":1,"y":2},{"action":"click","windowId":7},
+              {"action":"click","windowId":7,"viewId":"ok","x":1,"y":2},
+              {"action":"swipe","windowId":7,"x1":1,"y1":1,"x2":5,"y2":5}]}""",
+        )
+        assertEquals(200, status)
+        assertEquals(listOf("tap", "click_node", "click_node", "swipe"), seen.map { it.type })
+        assertEquals(listOf(7, null, null, 7), seen.map { it.windowId })
+    }
+
+    @Test
     fun invalidOrForbiddenStepRejectsWholeBatchBeforeAnythingRuns() = runBlocking {
         val bad = mapOf(
             """{"action":"install"}""" to "ACTION_NOT_ALLOWED",

@@ -934,6 +934,70 @@ class PicoCuMcpEndToEndTest(unittest.TestCase):
             run.assert_not_called()
         self.assertFalse(self.mock.requests)
 
+    WINDOWS_065 = [
+        {"id": 42, "packageName": "com.example.browser", "active": True, "role": "main", "coordinateSpace": "screen",
+         "displayId": 0, "bounds": {"left": 0, "top": 0, "right": 2640, "bottom": 1600}},
+        {"id": 50, "packageName": "com.example.browser", "active": False, "role": "subwindow",
+         "coordinateSpace": "window_local", "displayId": 0, "bounds": {"left": 0, "top": 0, "right": 900, "bottom": 1600}},
+    ]
+
+    def _actions(self) -> List[Dict[str, Any]]:
+        return [r["json_body"] for r in self.mock.requests if r["method"] == "POST"]
+
+    def test_window_bound_gestures_never_reach_the_wrong_window(self) -> None:
+        batch = {"steps": [{"action": "click", "windowId": 50, "x": 1, "y": 1}]}
+        calls = (
+            ("picocu_click", {"x": 10, "y": 20, "windowId": 50}),
+            ("picocu_gesture", {"type": "tap", "x": 10, "y": 20, "windowId": 50}),
+            ("picocu_scroll", {"direction": "down", "windowId": 50}),
+        )
+        self.mock.windows_override = self.WINDOWS_065
+        for tool, args in calls:
+            with self.subTest(tool=tool):
+                res = self._call_tool(tool, args)
+                self.assertTrue(res["isError"])
+                self.assertEqual("WINDOW_COORDINATES_NOT_SCREEN", json.loads(res["content"][0]["text"])["code"])
+        gone = self._call_tool("picocu_click", {"x": 1, "y": 1, "windowId": 99})
+        self.assertEqual("WINDOW_NOT_FOUND", json.loads(gone["content"][0]["text"])["code"])
+        self.assertEqual([], self._actions())
+
+        for tool, args in calls:
+            self.assertFalse(self._call_tool(tool, {**args, "windowId": 42})["isError"])
+        self.assertEqual([42, 42, 42], [a["windowId"] for a in self._actions()])
+
+        # Older devices drop windowId from gestures, so nothing may be sent to them.
+        self.mock.windows_override = None
+        self.mock.requests.clear()
+        for tool, args in (*calls[:2], ("picocu_run_steps", batch), ("picocu_tree", {"role": "subwindow"})):
+            with self.subTest(old_device=tool):
+                res = self._call_tool(tool, args)
+                self.assertTrue(res["isError"])
+                self.assertEqual("WINDOW_METADATA_UNAVAILABLE", json.loads(res["content"][0]["text"])["code"])
+        self.assertEqual({"/v1/windows"}, {r["path"] for r in self.mock.requests})
+
+    def test_tree_role_filter_is_forwarded(self) -> None:
+        self.mock.windows_override = self.WINDOWS_065
+        self.assertFalse(self._call_tool("picocu_tree", {"role": "subwindow", "windowId": 50})["isError"])
+        self.assertEqual(("subwindow", "50"), tuple(self.mock.last_request()["query"][k] for k in ("role", "windowId")))
+
+    def test_bridge_tunnel_stage_is_rebuilt_from_fixed_text(self) -> None:
+        bridge = picocu_client.PicoCuClient(bridge_cmd="dummy", max_retries=0, timeout=10, ssh_timeout=45)
+        stderr = json.dumps({"errorCode": "JUMP_HOST_TIMEOUT", "stage": "jump_host_timeout", "reason": "handshake_timeout",
+                             "error": "private-data", "hint": "private-data"}).encode()
+        with mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 2, b"", stderr)) as run:
+            with self.assertRaises(picocu_client.PicoCuTunnelError) as err:
+                bridge.health()
+        report = err.exception.to_dict()
+        self.assertEqual(("jump_host_timeout", "JUMP_HOST_TIMEOUT", 45),
+                         (report["stage"], report["code"], report["sshTimeoutSeconds"]))
+        self.assertNotIn("private-data", json.dumps(report))
+        self.assertEqual(60, run.call_args.kwargs["timeout"])
+        self.assertEqual("45", run.call_args.kwargs["env"]["PICOCU_SSH_TIMEOUT"])
+        self.assertEqual(45, json.loads(run.call_args.kwargs["input"])["sshTimeout"])
+        for bad in ("4", "121", "nan"):
+            with self.assertRaises(picocu_client.PicoCuValidationError):
+                picocu_client.PicoCuClient(bridge_cmd="dummy", env={"PICOCU_SSH_TIMEOUT": bad})
+
     def test_bridge_transport_rejects_bad_envelopes_without_echo(self):
         bridge_client = picocu_client.PicoCuClient(bridge_cmd="dummy", max_retries=0)
         for response in (b"private-data", b'{"status":true}', b'{"status":200,"headers":[]}',
@@ -999,10 +1063,13 @@ class PicoCuMcpEndToEndTest(unittest.TestCase):
         self.assertFalse(self.mock.last_request()["json_body"]["fallbackTap"])
 
         # 7. P1-2: click with coordinates + windowId/pkg/index MUST send tap (NOT drop coords!)
+        self.mock.windows_override = self.WINDOWS_065
         res_coord = self._call_tool(
             "picocu_click",
             {"x": 320, "y": 240, "windowId": 42, "pkg": "com.example.browser", "index": 0},
         )
+        self.mock.windows_override = None
+        self.assertEqual(self.mock.last_request()["json_body"]["windowId"], 42)
         self.assertFalse(res_coord["isError"])
         self.assertEqual(self.mock.last_request()["path"], "/v1/action")
         self.assertEqual(self.mock.last_request()["json_body"]["type"], "tap")
